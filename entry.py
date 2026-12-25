@@ -37,8 +37,8 @@ R_COV = 0.9975     # conservative 1 km radius so the kit's sampled scorer agrees
 
 CONFIGS = [
     # (n_candidates, spacing_km, radius_km, seed, use_splits)
-    (1200, 0.60, 3.0, 1, True),
-    (1500, 0.50, 3.0, 1, True),
+    (1500, 0.55, 3.0, 2, True),
+    (1800, 0.45, 3.0, 1, True),
 ]
 
 # ----------------------------------------------------------------------------------------------
