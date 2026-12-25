@@ -10,8 +10,10 @@ Recipe
    spacing); candidate edges are their Delaunay triangulation plus all pairs within RADIUS.
    Greedily add the edge (or bend an existing edge through a nearby candidate cell) with the
    most newly covered people per km of track, until the share within 1 km reaches COV_T.
-3. Direct trips: greedily add straight chords between active nodes that reduce the mean
-   network/straight detour over all peak pairs the most per km, until detour <= DET_T.
+3. Direct trips: greedily add straight chords (peak pairs, active-active candidate edges,
+   and junctions between interior points of two existing edges, which may split an edge)
+   that reduce the mean network/straight detour over all peak pairs the most per km,
+   until detour <= DET_T.
 4. Prune: repeatedly (a) shortcut degree-2 Steiner nodes, (b) slide Steiner nodes toward the
    geometric median of their neighbours as far as coverage allows (line search), (c) remove
    the edge with the smallest slack-normalised harm per km saved while keeping all
@@ -35,8 +37,8 @@ R_COV = 0.9975     # conservative 1 km radius so the kit's sampled scorer agrees
 
 CONFIGS = [
     # (n_candidates, spacing_km, radius_km, seed, use_splits)
-    (800, 0.80, 3.0, 1, True),
-    (1000, 0.70, 3.0, 1, True),
+    (1200, 0.60, 3.0, 1, True),
+    (1500, 0.50, 3.0, 1, True),
 ]
 
 # ----------------------------------------------------------------------------------------------
@@ -52,6 +54,7 @@ class Net:
         self.pk = len(self.P)
         self.pdist = cdist(self.P, self.P)
         self._mcache = {}
+        self._nkeys = {}
 
     def mask(self, Q, a, b):
         key = (int(a), int(b)) if a < b else (int(b), int(a))
@@ -67,12 +70,23 @@ class Net:
                 proj = p + t[:, None] * ab
                 m = ((self.px - proj) ** 2).sum(1) <= R_COV * R_COV
             self._mcache[key] = m
+            self._nkeys.setdefault(key[0], set()).add(key)
+            self._nkeys.setdefault(key[1], set()).add(key)
         return m
 
     def invalidate(self, s):
-        for k in list(self._mcache):
-            if s in k:
-                del self._mcache[k]
+        ks = self._nkeys.pop(s, None)
+        if not ks:
+            return
+        for k in list(ks):
+            if k[0] == s and k[1] == s:
+                continue
+            self._mcache.pop(k, None)
+            o = k[1] if k[0] == s else k[0]
+            if o != s:
+                os_ = self._nkeys.get(o)
+                if os_ is not None:
+                    os_.discard(k)
 
     def counts(self, Q, E):
         c = np.zeros(len(self.px), np.int16)
@@ -104,15 +118,19 @@ class Net:
             for k, (a, b) in enumerate(E):
                 adj[a].append((b, k)); adj[b].append((a, k))
         m = len(E)
-        lengths = np.array([math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]) for a, b in E])
+        if m:
+            ea = np.fromiter((e[0] for e in E), np.int32, m)
+            eb = np.fromiter((e[1] for e in E), np.int32, m)
+            lengths = np.hypot(Q[ea, 0] - Q[eb, 0], Q[ea, 1] - Q[eb, 1])
+        else:
+            ea = eb = np.zeros(0, np.int32)
+            lengths = np.zeros(0)
         length = float(lengths.sum()) if m else 0.0
         if counts is None and m:
             counts = self.counts(Q, E)
         cov = self.cov(counts) if m else 0.0
-        rows, cols = [], []
-        for a, b in E:
-            rows += [a, b]; cols += [b, a]
-        G = csr_matrix((np.repeat(lengths, 2), (rows, cols)), shape=(n, n))
+        rows = np.concatenate([ea, eb]); cols = np.concatenate([eb, ea])
+        G = csr_matrix((np.concatenate([lengths, lengths]), (rows, cols)), shape=(n, n))
         dist = dijkstra(G, directed=False, indices=detp)
         det = 0.0; cnt = 0
         for i in range(len(detp)):
@@ -268,16 +286,18 @@ def tsp_tour(P, seed=1, restarts=6):
 # ----------------------------------------------------------------------------------------------
 def pick_steiner(X, P, ncand, spacing):
     order = np.argsort(-X[:, 2], kind="stable")
-    pts = [np.asarray(p, float) for p in P]
+    pts = np.asarray(P, float).reshape(-1, 2).copy()
     out = []
+    sp2 = spacing * spacing
     for i in order:
         if len(out) >= ncand:
             break
         p = X[i, :2]
-        dmin = min(np.hypot(pts[k][0] - p[0], pts[k][1] - p[1]) for k in range(len(pts)))
-        if dmin < spacing:
+        dx = pts[:, 0] - p[0]; dy = pts[:, 1] - p[1]
+        if float((dx * dx + dy * dy).min()) < sp2:
             continue
-        out.append(p); pts.append(p)
+        out.append(p)
+        pts = np.vstack([pts, p[None, :]])
     return np.array(out) if out else np.zeros((0, 2))
 
 
@@ -464,6 +484,211 @@ def detour_chords(Q, E, pk, det_t, active, cand):
         det = float(np.mean(D[:, detp][iu] / spairs))
         poly += 1
     return E
+
+
+
+def _seg_seg_batch(p1, q1, p2, q2):
+    """Vectorised closest points between segments p1-q1 and p2-q2 (each (M,2)).
+    Returns s, t, dist (params on each segment, Euclidean distance)."""
+    d1 = q1 - p1; d2 = q2 - p2
+    r = p1 - p2
+    a = (d1 * d1).sum(1)
+    e = (d2 * d2).sum(1)
+    f = (d2 * r).sum(1)
+    c = (d1 * r).sum(1)
+    b = (d1 * d2).sum(1)
+    eps = 1e-12
+    M = len(a)
+    s = np.zeros(M); t = np.zeros(M)
+    # general case
+    denom = a * e - b * b
+    with np.errstate(divide='ignore', invalid='ignore'):
+        s_gen = np.where(denom > eps * a * e, np.clip((b * f - c * e) / np.where(denom > 0, denom, 1.0), 0.0, 1.0), 0.0)
+        t_gen = (b * s_gen + f) / np.where(e > eps, e, 1.0)
+        # clamp t to [0,1] then recompute s
+        t_lt = t_gen < 0.0
+        t_gt = t_gen > 1.0
+        s_gen = np.where(t_lt, np.clip(-c / np.where(a > eps, a, 1.0), 0.0, 1.0), s_gen)
+        s_gen = np.where(t_gt, np.clip((b - c) / np.where(a > eps, a, 1.0), 0.0, 1.0), s_gen)
+        t_gen = np.clip(t_gen, 0.0, 1.0)
+    s = np.where(a > eps, s_gen, 0.0)
+    t = np.where(e > eps, t_gen, np.where(a > eps, np.clip(-c / np.where(a > eps, a, 1.0), 0.0, 1.0), 0.0))
+    # if e <= eps: t = 0, s = clip(-c/a)
+    degen_e = e <= eps
+    if degen_e.any():
+        s = np.where(degen_e & (a > eps), np.clip(-c / np.where(a > eps, a, 1.0), 0.0, 1.0), s)
+        t = np.where(degen_e, 0.0, t)
+    degen_a = a <= eps
+    if degen_a.any():
+        t = np.where(degen_a, np.where(e > eps, np.clip(f / np.where(e > eps, e, 1.0), 0.0, 1.0), 0.0), t)
+        s = np.where(degen_a, 0.0, s)
+    p = p1 + s[:, None] * d1
+    q = p2 + t[:, None] * d2
+    dist = np.hypot(p[:, 0] - q[:, 0], p[:, 1] - q[:, 1])
+    return s, t, dist, p, q
+
+
+def detour_chords2(Q, E, pk, det_t, active, cand, max_pairs_gap=4.0):
+    """Greedily add straight chords (peak pairs, active-active candidate edges, and
+    chords between interior points of existing edges) maximising mean peak-pair detour
+    reduction per km until detour <= det_t.  Interior chords may split edges."""
+    E = sorted(set(E))
+    detp = list(range(pk))
+    straight = cdist(Q[:pk], Q[:pk])
+    iu = np.triu_indices(pk, 1)
+    spairs = straight[iu]
+    ssum = float(spairs.sum())
+    n0 = len(Q)
+    active = np.concatenate([np.asarray(active, bool), np.zeros(0, bool)])
+
+    def metric_dist(Q, Ecur):
+        n = len(Q)
+        m = len(Ecur)
+        if m:
+            ea = np.fromiter((e[0] for e in Ecur), np.int32, m)
+            eb = np.fromiter((e[1] for e in Ecur), np.int32, m)
+            lengths = np.hypot(Q[ea, 0] - Q[eb, 0], Q[ea, 1] - Q[eb, 1])
+        else:
+            ea = eb = np.zeros(0, np.int32); lengths = np.zeros(0)
+        rows = np.concatenate([ea, eb]); cols = np.concatenate([eb, ea])
+        G = csr_matrix((np.concatenate([lengths, lengths]), (rows, cols)), shape=(n, n))
+        return dijkstra(G, directed=False, indices=detp)
+
+    # static node-node candidates
+    seen = set(E)
+    cl = []
+    for a in range(pk):
+        for b in range(a + 1, pk):
+            if (a, b) not in seen:
+                seen.add((a, b)); cl.append((a, b))
+    for (a, b) in cand:
+        if active[a] and active[b] and (a, b) not in seen and a != b:
+            seen.add((a, b)); cl.append((a, b))
+    chords = np.array(cl, np.int32) if cl else np.zeros((0, 2), np.int32)
+    Ls = np.array([math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]) for a, b in cl], float)
+    Ls[Ls < 1e-9] = 1e-9
+
+    D = metric_dist(Q, E)
+    det = float(np.mean(D[:, detp][iu] / spairs))
+    poly = 0
+    while det > det_t - 1e-4 and poly < 300:
+        baseM = D[:, detp]
+        best = None  # (score, kind, data)
+        Eset = set(E)
+        # ---- node-node chords ----
+        ev = np.array([(int(a), int(b)) not in Eset for a, b in chords.tolist()], bool) if len(chords) else np.zeros(0, bool)
+        ch = max(1, 400000 // max(1, pk * pk))
+        for st0 in range(0, len(chords), ch):
+            idx = np.arange(st0, min(len(chords), st0 + ch))
+            idx = idx[ev[idx]]
+            if len(idx) == 0:
+                continue
+            A = chords[idx, 0]; B = chords[idx, 1]; L = Ls[idx]
+            Da = D[:, A].T; Db = D[:, B].T
+            newM = np.minimum(baseM[None], np.minimum(Da[:, :, None] + L[:, None, None] + Db[:, None, :],
+                                                      Db[:, :, None] + L[:, None, None] + Da[:, None, :]))
+            gain = np.maximum(0.0, baseM[None] - newM)[:, iu[0], iu[1]].sum(1) / ssum
+            sc = gain / L
+            k = int(np.argmax(sc))
+            if sc[k] > 0 and (best is None or sc[k] > best[0]):
+                a, b = int(A[k]), int(B[k])
+                best = (float(sc[k]), 0, (min(a, b), max(a, b)))
+        # ---- interior chords between edge pairs ----
+        m = len(E)
+        if m >= 2:
+            ea = np.fromiter((e[0] for e in E), np.int32, m)
+            eb = np.fromiter((e[1] for e in E), np.int32, m)
+            qa = Q[ea]; qb = Q[eb]
+            ela = np.hypot(qb[:, 0] - qa[:, 0], qb[:, 1] - qa[:, 1])
+            mid = 0.5 * (qa + qb)
+            tree = cKDTree(mid)
+            rad = max_pairs_gap + float(ela.max()) + 1.0
+            pairs = tree.query_pairs(rad, output_type='ndarray')
+            pairs = pairs[np.lexsort((pairs[:, 1], pairs[:, 0]))]
+            if len(pairs):
+                i1 = pairs[:, 0].astype(np.int64); i2 = pairs[:, 1].astype(np.int64)
+                # drop pairs sharing a node
+                share = ((ea[i1] == ea[i2]) | (ea[i1] == eb[i2]) | (eb[i1] == ea[i2]) | (eb[i1] == eb[i2]))
+                i1 = i1[~share]; i2 = i2[~share]
+                if len(i1):
+                    s_, t_, L_, p_, q_ = _seg_seg_batch(qa[i1], qb[i1], qa[i2], qb[i2])
+                    keep = (L_ <= max_pairs_gap) & (L_ >= 0.0)
+                    i1 = i1[keep]; i2 = i2[keep]; s_ = s_[keep]; t_ = t_[keep]; L_ = L_[keep]; p_ = p_[keep]; q_ = q_[keep]
+                    if len(i1):
+                        M = len(i1)
+                        Ls2 = np.maximum(L_, 1e-9)
+                        # distance from each peak to interior point p (on edge i1)
+                        a1 = ea[i1]; b1 = eb[i1]; la1 = ela[i1]
+                        Dp = np.minimum(D[:, a1].T + (s_ * la1)[:, None], D[:, b1].T + ((1.0 - s_) * la1)[:, None])
+                        a2 = ea[i2]; b2 = eb[i2]; la2 = ela[i2]
+                        Dq = np.minimum(D[:, a2].T + (t_ * la2)[:, None], D[:, b2].T + ((1.0 - t_) * la2)[:, None])
+                        ch2 = max(1, 400000 // max(1, pk * pk))
+                        # zero-length free junctions handled alongside (score uses max(L,1e-9))
+                        for st0 in range(0, M, ch2):
+                            sl = slice(st0, min(M, st0 + ch2))
+                            dp = Dp[sl]; dq = Dq[sl]; Lc = Ls2[sl]
+                            newM = np.minimum(baseM[None], np.minimum(dp[:, :, None] + Lc[:, None, None] + dq[:, None, :],
+                                                                      dq[:, :, None] + Lc[:, None, None] + dp[:, None, :]))
+                            gain = np.maximum(0.0, baseM[None] - newM)[:, iu[0], iu[1]].sum(1) / ssum
+                            sc = gain / Lc
+                            k = int(np.argmax(sc))
+                            if sc[k] > 0 and (best is None or sc[k] > best[0]):
+                                j = st0 + k
+                                best = (float(sc[k]), 1, (int(i1[j]), int(i2[j]), float(s_[j]), float(t_[j]),
+                                                          p_[j].copy(), q_[j].copy(), float(L_[j])))
+        if best is None:
+            break
+        sc_best, kind, data = best
+        if kind == 0:
+            a, b = data
+            E = sorted(E + [(a, b)])
+        else:
+            i, j, si, tj, p, q, L = data
+            ai, bi = E[i]; aj, bj = E[j]
+            n_cur = len(Q)
+            new_nodes = []
+            if L < 1e-9:
+                if si <= 1e-9:
+                    ni = ai
+                elif si >= 1.0 - 1e-9:
+                    ni = bi
+                else:
+                    new_nodes.append(p); ni = n_cur + len(new_nodes) - 1
+                nj = ni
+            else:
+                if si <= 1e-9:
+                    ni = ai
+                elif si >= 1.0 - 1e-9:
+                    ni = bi
+                else:
+                    new_nodes.append(p); ni = n_cur + len(new_nodes) - 1
+                if tj <= 1e-9:
+                    nj = aj
+                elif tj >= 1.0 - 1e-9:
+                    nj = bj
+                else:
+                    new_nodes.append(q); nj = n_cur + len(new_nodes) - 1
+            E2 = []
+            for k2, (a, b) in enumerate(E):
+                if k2 == i and ni != a and ni != b:
+                    E2.append((min(a, ni), max(a, ni)))
+                    E2.append((min(ni, b), max(ni, b)))
+                elif k2 == j and nj != a and nj != b:
+                    E2.append((min(a, nj), max(a, nj)))
+                    E2.append((min(nj, b), max(nj, b)))
+                else:
+                    E2.append((a, b))
+            if nj != ni:
+                E2.append((min(ni, nj), max(ni, nj)))
+            E2 = [(min(a, b), max(a, b)) for a, b in E2 if a != b]
+            if new_nodes:
+                Q = np.vstack([Q, np.array(new_nodes, float)])
+                active = np.concatenate([active, np.ones(len(Q) - len(active), bool)])
+            E = sorted(set(E2))
+        D = metric_dist(Q, E)
+        det = float(np.mean(D[:, detp][iu] / spairs))
+        poly += 1
+    return Q, E
 
 
 # ----------------------------------------------------------------------------------------------
@@ -679,22 +904,31 @@ def compress(Q, E, pk):
     return Q2, E2
 
 
-def solve(people, peaks):
+def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=True, interior=True, gap=4.0):
+    pk = len(P)
+    net = Net(X, P)
+    S = pick_steiner(X, P, ncand, spacing)
+    Q = np.vstack([P, S]) if len(S) else P.copy()
+    cand = cand_edges(Q, radius)
+    Q, E, active = build_network(net, Q, pk, cov_t, det_t, cand, seed, splits)
+    if interior:
+        Q, E = detour_chords2(Q, sorted(E), pk, det_t, active, cand, max_pairs_gap=gap)
+    else:
+        E = detour_chords(Q, sorted(E), pk, det_t, active, cand)
+    Q, E, st = prune(net, Q, E, pk, cov_t, det_t, cut_t)
+    for _ in range(2):
+        Q, E, counts = refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t)
+        Q, E, st = prune(net, Q, E, pk, cov_t, det_t, cut_t)
+    return Q, E, st
+
+
+def solve(people, peaks, interior=True, gap=4.0):
     X = np.asarray(people, float)
     P = np.asarray(peaks, float)
     pk = len(P)
     best = None  # (feasible, length, Q, E, st)
     for (ncand, spacing, radius, seed, splits) in CONFIGS:
-        net = Net(X, P)
-        S = pick_steiner(X, P, ncand, spacing)
-        Q = np.vstack([P, S]) if len(S) else P.copy()
-        cand = cand_edges(Q, radius)
-        Q, E, active = build_network(net, Q, pk, COV_T, DET_T, cand, seed, splits)
-        E = detour_chords(Q, E, pk, DET_T, active, cand)
-        Q, E, st = prune(net, Q, E, pk, COV_T, DET_T, CUT_T)
-        for _ in range(2):
-            Q, E, counts = refine_reloc(net, Q, E, pk, COV_T, DET_T, CUT_T)
-            Q, E, st = prune(net, Q, E, pk, COV_T, DET_T, CUT_T)
+        Q, E, st = run_config(X, P, COV_T, DET_T, CUT_T, ncand, spacing, radius, seed, splits, interior, gap)
         ok = feasible(st, COV_T, DET_T, CUT_T)
         key = (0 if ok else 1, st["length_km"])
         if best is None or key < best[0]:
