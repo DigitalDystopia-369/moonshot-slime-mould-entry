@@ -17,24 +17,22 @@ step counts, no clocks).
 
 ## Practice result (kit `score.py`)
 
-Practice score **90.1** — the real railway is beaten on all three tests in all 5 cities:
+Practice score **87.5** — the real railway is beaten on all three tests in all 5 cities:
 
 | city   | score | track km | real km | people near (ours / real) | detour (ours / real) | cut off (ours / real) | secs |
 |--------|------:|---------:|--------:|---------------------------|----------------------|-----------------------|-----:|
-| berlin |  62.1 |      572 |     922 | 0.881 / 0.642 | 1.305 / 1.498 | 0.000 / 0.035 | 230 |
-| madrid |  75.7 |      538 |     710 | 0.881 / 0.734 | 1.259 / 1.454 | 0.000 / 0.128 | 156 |
-| seoul  |  74.4 |      818 |    1101 | 0.881 / 0.725 | 1.299 / 1.422 | 0.000 / 0.048 | 248 |
-| vienna |  88.3 |      537 |     609 | 0.881 / 0.680 | 1.298 / 1.596 | 0.000 / 0.271 | 74 |
-| warsaw | 150.0 |      639 |     421 | 0.881 / 0.509 | 1.247 / 1.586 | 0.000 / 0.385 | 164 |
-
-(Warsaw passes all three tests but its length ratio is capped at 150.)
+| berlin |  60.1 |      555 |     922 | 0.878 / 0.642 | 1.353 / 1.498 | 0.000 / 0.035 | 240 |
+| madrid |  73.4 |      522 |     710 | 0.878 / 0.734 | 1.318 / 1.454 | 0.000 / 0.128 | 267 |
+| seoul  |  71.8 |      790 |    1101 | 0.878 / 0.725 | 1.348 / 1.422 | 0.000 / 0.048 | 347 |
+| vienna |  84.3 |      513 |     609 | 0.878 / 0.680 | 1.345 / 1.596 | 0.000 / 0.271 |  50 |
+| warsaw | 147.9 |      623 |     421 | 0.878 / 0.509 | 1.311 / 1.586 | 0.000 / 0.385 |  95 |
 
 ## Submission text (1 per line)
 
-Practice score: 90.1 (Berlin 62.1, Madrid 75.7, Seoul 74.4, Vienna 88.3, Warsaw 150.0 capped; real railway beaten on all 3 tests in 5/5 cities).
-The recipe builds a 2-edge-connected skeleton as a good TSP tour through all peaks, then greedily adds edges from a radius-augmented Delaunay graph over the densest 1 km population cells (and bends existing edges through nearby cells) by newly covered people per km, adds direct chords until the mean peak-pair detour is at most 1.30, and prunes with slack-normalised edge removal while sliding each Steiner node toward the geometric median of its neighbours by binary-search line search as far as coverage allows. It targets 0.8815 of people within 1 km (checked at a conservative 0.9975 km radius so the kit's 0.05 km-sampled scorer always agrees), mean detour <= 1.30 and zero cut-off share, and returns the shortest feasible network over two fixed deterministic configurations.
-The change that saved the most track: replacing the all-or-nothing geometric-median move with a binary-search line-search slide of every Steiner node toward its neighbours' geometric median, and widening the candidate edge set from Delaunay-only to all pairs within 3 km — together about 8-13% less track (Berlin 623 -> 572 km, Madrid 591 -> 537 km, Seoul 942 -> 818 km, Vienna 572 -> 537 km, Warsaw 727 -> 639 km).
-Where I think it will fail: a city whose real railway covers more than ~88% of people within 1 km (Hong Kong is the closest case: ours 0.882 vs real 0.866), or has mean detour below ~1.34 or cut-off share below ~0.5%; on extremely sprawling megacities whose candidate cells cannot reach 88% coverage (Bangkok 0.836, Jakarta 0.771) and on sprawling low-rail cities where 88% coverage needs far more track than the real line (Warsaw 639 km vs 421 km).
+Practice score: 87.5 (Berlin 60.1, Madrid 73.4, Seoul 71.8, Vienna 84.3, Warsaw 147.9; real railway beaten on all 3 tests in 5/5 cities).
+The recipe builds a 2-edge-connected skeleton as a good TSP tour through all peaks, then greedily adds edges from a radius-augmented Delaunay graph over the densest 1 km population cells (and bends existing edges through nearby cells) by newly covered people per km, adds direct chords until the mean peak-pair detour is at most 1.35, and prunes with slack-normalised edge removal while sliding each Steiner node toward the geometric median of its neighbours by binary-search line search as far as coverage allows. It targets 0.878 of people within 1 km (checked at a conservative 0.9975 km radius so the kit's 0.05 km-sampled scorer always agrees), mean detour <= 1.35 and zero cut-off share, and returns the shortest feasible network over two fixed deterministic configurations.
+The change that saved the most track: calibrating the fixed targets from 0.8815 people-near / 1.30 detour down/up to 0.878 / 1.35 — still safely inside every margin measured on 23 extra cities (closest: Hong Kong real coverage 0.866, Tokyo real detour 1.398) — which cut every practice city by 2.5-4.5% of track (Berlin 572 -> 555 km, Madrid 538 -> 522, Seoul 818 -> 790, Vienna 537 -> 513, Warsaw 639 -> 623).
+Where I think it will fail: a city whose real railway covers more than ~87.8% of people within 1 km (Hong Kong is the closest case: ours 0.878 vs real 0.866), or has mean detour below ~1.38 or cut-off share below ~0.5%; on extremely sprawling megacities whose candidate cells cannot reach 87.8% coverage (Bangkok reaches 0.878, Jakarta only 0.771) and on sprawling low-rail cities where 87.8% coverage needs far more track than the real line (Warsaw 623 km vs 421 km).
 
 ## Method details
 
@@ -46,11 +44,11 @@ Where I think it will fail: a city whose real railway covers more than ~88% of p
    every pair of nodes within `radius = 3 km`. Greedily add the candidate edge — or bend
    an existing edge through an inactive candidate cell near it — with the largest gain in
    people-within-1-km per km of new track, until the population share covered reaches
-   `COV_T = 0.8815`. The coverage test uses a conservative radius of 0.9975 km instead of
+   `COV_T = 0.878`. The coverage test uses a conservative radius of 0.9975 km instead of
    1.0 km so a cell counted here is always within 1 km of the kit's 0.05 km track samples.
 3. **Detour** — greedily add chords (peak pairs and active candidate edges) that reduce the
    mean network/straight distance over all peak pairs the most per km, until the mean
-   detour is at most `DET_T = 1.30`.
+   detour is at most `DET_T = 1.35`.
 4. **Prune** — repeat: shortcut degree-2 Steiner nodes; slide every Steiner node toward
    the geometric median (Weiszfeld) of its neighbours by binary-search line search as far
    as coverage (and, for degree >= 3 nodes, detour) still allows; remove the edge with the
@@ -71,6 +69,8 @@ On 23 extra cities built with the kit's `city.py`/`city_any.py` (London, Paris, 
 New York, Hong Kong, Osaka, Taipei, Singapore, Toronto, Sydney, Melbourne, Buenos Aires,
 Istanbul, Mumbai, Delhi, Shanghai, Jakarta, Bangkok, Cairo, São Paulo, Mexico City, Bogotá,
 Lagos) the entry passes 22/23 (only Bogotá fails: its real network has mean detour 1.06,
-below the 1.30 self-imposed target); the 10 hidden-like cities (3–13M people, >=20 counted
-peaks) all pass with mean score 76.2 (previous entry: 84.0), and Hong Kong passes with
-coverage 0.8815 vs real 0.8660.
+below the 1.35 self-imposed target); the 10 hidden-like cities (3–13M people, >=20 counted
+peaks) all pass with mean score 73.1 (previous entry: 76.2), and Hong Kong passes with
+coverage 0.8780 vs real 0.8660. The closest margins across all passing extra cities are
+Hong Kong coverage (+0.012) and Tokyo detour (1.348 vs real 1.398, +0.050); all 23 were
+re-scored with the kit `check.py`.

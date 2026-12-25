@@ -27,8 +27,8 @@ from scipy.spatial.distance import cdist
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 
-COV_T = 0.8815     # target share of people within 1 km of track
-DET_T = 1.30       # target mean detour over all peak pairs
+COV_T = 0.878      # target share of people within 1 km of track
+DET_T = 1.35       # target mean detour over all peak pairs
 CUT_T = 0.0        # target cut-off share (no bridge may strand a peak)
 EPS = 1e-9
 R_COV = 0.9975     # conservative 1 km radius so the kit's sampled scorer agrees
