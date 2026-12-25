@@ -7,22 +7,22 @@ Recipe
 1. Span all peaks with a short 2-edge-connected skeleton: an improved nearest-neighbour
    2-opt/relocate TSP tour over the peaks (a cycle is bridgeless, so no peak can be cut off).
 2. Cover people: candidate nodes are the densest 1 km population cells (spread by a minimum
-   spacing); candidate edges are their Delaunay triangulation. Greedily add the edge (or split
-   an existing edge through a candidate cell) with the most newly covered people per km of
-   track, until the population share within 1 km of track reaches COV_T.
+   spacing); candidate edges are their Delaunay triangulation plus all pairs within RADIUS.
+   Greedily add the edge (or bend an existing edge through a nearby candidate cell) with the
+   most newly covered people per km of track, until the share within 1 km reaches COV_T.
 3. Direct trips: greedily add straight chords between active nodes that reduce the mean
    network/straight detour over all peak pairs the most per km, until detour <= DET_T.
-4. Prune: repeatedly (a) shortcut degree-2 Steiner nodes, (b) slide Steiner nodes to the
-   geometric median of their neighbours, (c) remove the edge with the smallest
-   slack-normalised harm per km saved while keeping all constraints.
-5. Run several deterministic candidate configurations (spacing/seed) and keep the shortest
-   feasible network.
+4. Prune: repeatedly (a) shortcut degree-2 Steiner nodes, (b) slide Steiner nodes toward the
+   geometric median of their neighbours as far as coverage allows (line search), (c) remove
+   the edge with the smallest slack-normalised harm per km saved while keeping all
+   constraints. Alternate line-search relocation and removal until nothing changes.
+5. Run several deterministic candidate configurations and keep the shortest feasible network.
 
 All arithmetic is deterministic (fixed seeds, fixed step counts, no clocks).
 """
 import sys, json, math
 import numpy as np
-from scipy.spatial import Delaunay
+from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
@@ -31,15 +31,13 @@ COV_T = 0.8815     # target share of people within 1 km of track
 DET_T = 1.30       # target mean detour over all peak pairs
 CUT_T = 0.0        # target cut-off share (no bridge may strand a peak)
 EPS = 1e-9
+R_COV = 0.9975     # conservative 1 km radius so the kit's sampled scorer agrees
 
 CONFIGS = [
-    # (n_candidates, spacing_km, seed, use_splits)
-    (1000, 0.70, 1, True),
-    (1000, 0.70, 2, True),
-    (1000, 0.70, 3, True),
-    (800, 0.80, 1, True),
+    # (n_candidates, spacing_km, radius_km, seed, use_splits)
+    (800, 0.80, 3.0, 1, True),
+    (1000, 0.70, 3.0, 1, True),
 ]
-
 
 # ----------------------------------------------------------------------------------------------
 # fast evaluator (same definitions as the kit's check.py)
@@ -63,11 +61,11 @@ class Net:
             ab = q - p
             L2 = float(ab @ ab)
             if L2 < 1e-12:
-                m = ((self.px - p) ** 2).sum(1) <= 1.0
+                m = ((self.px - p) ** 2).sum(1) <= R_COV * R_COV
             else:
                 t = np.clip(((self.px - p) @ ab) / L2, 0.0, 1.0)
                 proj = p + t[:, None] * ab
-                m = ((self.px - proj) ** 2).sum(1) <= 1.0
+                m = ((self.px - proj) ** 2).sum(1) <= R_COV * R_COV
             self._mcache[key] = m
         return m
 
@@ -289,13 +287,23 @@ def delaunay_edges(Q):
                    for t in tri.simplices for a, b in ((t[0], t[1]), (t[1], t[2]), (t[0], t[2]))})
 
 
+def cand_edges(Q, radius):
+    E = set(delaunay_edges(Q))
+    if radius > 0 and len(Q) > 1:
+        tree = cKDTree(Q)
+        for i, j in tree.query_pairs(float(radius)):
+            E.add((min(int(i), int(j)), max(int(i), int(j))))
+    return sorted(E)
+
+
 # ----------------------------------------------------------------------------------------------
 # construction
 # ----------------------------------------------------------------------------------------------
-def build_network(net, Q, pk, cov_t, det_t, ncand_edges, seed, use_splits):
+def build_network(net, Q, pk, cov_t, det_t, cand, seed, use_splits):
     P = Q[:pk]
-    X = net.X
-    t0 = 0.0
+    pw = net.pw
+    ncell = len(pw)
+    n = len(Q)
     # 1) TSP tour over peaks
     tour = tsp_tour(P, seed=seed)
     E = set()
@@ -303,79 +311,106 @@ def build_network(net, Q, pk, cov_t, det_t, ncand_edges, seed, use_splits):
         a, b = tour[i], tour[(i + 1) % len(tour)]
         if a != b:
             E.add((min(a, b), max(a, b)))
-    active = set(range(pk))
-    cnts = np.zeros(len(X), np.int16)
+    active = np.zeros(n, bool)
+    active[:pk] = True
+    counts = np.zeros(ncell, np.int16)
+    for a, b in E:
+        counts += net.mask(Q, a, b)
+    cov = float(pw[counts > 0].sum() / net.tot)
+    # sparse index arrays for candidate edge masks (fast gain evaluation)
+    nce = len(cand)
+    ca = np.array([e[0] for e in cand], np.int32)
+    cb = np.array([e[1] for e in cand], np.int32)
+    clen = np.array([math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]) for a, b in cand], float)
+    clen[clen < 1e-9] = 1e-9
+    cpos = {e: k for k, e in enumerate(cand)}
+    flat_parts = []
+    offs = np.zeros(nce + 1, np.int64)
+    for k, e in enumerate(cand):
+        idx = np.flatnonzero(net.mask(Q, e[0], e[1])).astype(np.int32)
+        flat_parts.append(idx)
+        offs[k + 1] = offs[k] + len(idx)
+    flat = np.concatenate(flat_parts) if flat_parts else np.zeros(0, np.int32)
+    eid = np.repeat(np.arange(nce, dtype=np.int32), offs[1:] - offs[:-1])
+    inE = np.zeros(nce, bool)
     for e in E:
-        cnts += net.mask(Q, e[0], e[1])
-    covered = cnts > 0
-    cov = net.cov(cnts)
-    # 2) greedy coverage additions
-    inc_edges = {}
-    for e in ncand_edges:
-        inc_edges.setdefault(e[0], []).append(e[1])
-        inc_edges.setdefault(e[1], []).append(e[0])
+        k = cpos.get(e)
+        if k is not None:
+            inE[k] = True
+    tree = cKDTree(Q[pk:]) if (use_splits and n > pk) else None
+    # 2) greedy coverage additions (edge adds and bends through candidate cells)
     while cov < cov_t:
-        unc = ~covered
-        covpop = float(net.pw[covered].sum())
-        best = None
-        for e in ncand_edges:
-            a, b = e
-            if e in E:
-                continue
-            if a not in active and b not in active:
-                continue
-            gain = float(net.pw[net.mask(Q, a, b) & unc].sum())
-            if gain <= 0:
-                continue
-            L = math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1])
-            sc = gain / L
-            if best is None or sc > best[0]:
-                best = (sc, ("add", e), gain, L)
-        if use_splits:
-            for s in range(pk, len(Q)):
-                if s in active:
+        covered = counts > 0
+        w = np.where(covered, 0.0, pw)
+        g = np.bincount(eid, weights=w[flat], minlength=nce) if nce else np.zeros(0)
+        allow = (active[ca] | active[cb]) & (~inE) & (g > 0.0)
+        best_sc = -1.0
+        best_k = -1
+        if allow.any():
+            sc = np.where(allow, g / clen, -1.0)
+            k = int(np.argmax(sc))
+            best_sc = float(sc[k]); best_k = k
+        best_split = None
+        if tree is not None:
+            for (a, b) in sorted(E):
+                ax, ay = Q[a]; bx, by = Q[b]
+                L = math.hypot(bx - ax, by - ay)
+                pts = [[ax + t * (bx - ax), ay + t * (by - ay)] for t in (0.25, 0.5, 0.75)]
+                sset = set()
+                for lst in tree.query_ball_point(pts, 1.35):
+                    sset.update(lst)
+                if not sset:
                     continue
-                an = [v for v in inc_edges.get(s, []) if v in active]
-                if len(an) < 2:
-                    continue
-                for ii in range(len(an)):
-                    for jj in range(ii + 1, len(an)):
-                        a, b = an[ii], an[jj]
-                        key_ab = (min(a, b), max(a, b))
-                        if key_ab not in E:
-                            continue
-                        e1 = (min(a, s), max(a, s)); e2 = (min(s, b), max(s, b))
-                        c2 = cnts - net.mask(Q, key_ab[0], key_ab[1]) + net.mask(Q, e1[0], e1[1]) + net.mask(Q, e2[0], e2[1])
-                        gain = float(net.pw[c2 > 0].sum()) - covpop
-                        if gain <= 0:
-                            continue
-                        dL = (math.hypot(Q[a, 0] - Q[s, 0], Q[a, 1] - Q[s, 1]) +
-                              math.hypot(Q[s, 0] - Q[b, 0], Q[s, 1] - Q[b, 1]) -
-                              math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]))
-                        if dL <= 1e-9:
-                            continue
-                        sc = gain / dL
-                        if best is None or sc > best[0]:
-                            best = (sc, ("split", (a, s, b, key_ab, e1, e2, c2)), gain, dL)
-        if best is None:
+                m_ab = net.mask(Q, a, b)
+                lost = m_ab & (counts == 1)
+                lostw = pw[lost]
+                for j in sorted(sset):
+                    s = pk + int(j)
+                    if active[s]:
+                        continue
+                    e1 = (a, s) if a < s else (s, a)
+                    e2 = (b, s) if b < s else (s, b)
+                    dL = (math.hypot(Q[a, 0] - Q[s, 0], Q[a, 1] - Q[s, 1]) +
+                          math.hypot(Q[b, 0] - Q[s, 0], Q[b, 1] - Q[s, 1]) - L)
+                    if dL <= 1e-9:
+                        continue
+                    newm = net.mask(Q, e1[0], e1[1]) | net.mask(Q, e2[0], e2[1])
+                    gain = float(pw[newm & ~covered].sum() - lostw[~newm[lost]].sum())
+                    if gain <= 0:
+                        continue
+                    ssc = gain / dL
+                    if ssc > best_sc:
+                        best_sc = ssc
+                        best_split = (a, b, s, e1, e2, m_ab, newm, lost)
+        if best_sc <= 0:
             break
-        sc, mv, gain, dL = best
-        if mv[0] == "add":
-            e = mv[1]
-            E.add(e); cnts = cnts + net.mask(Q, e[0], e[1])
-            active.add(e[0]); active.add(e[1])
+        if best_split is not None and (best_k < 0 or best_sc > float(g[best_k] / clen[best_k])):
+            a, b, s, e1, e2, m_ab, newm, lost = best_split
+            E.discard((a, b)); E.add(e1); E.add(e2)
+            counts[m_ab] -= 1
+            counts += newm
+            active[s] = True
+            for e in ((a, b), e1, e2):
+                k2 = cpos.get(e)
+                if k2 is not None:
+                    inE[k2] = (e != (a, b)) and (e in E)
         else:
-            a, s, b, key_ab, e1, e2, c2 = mv[1]
-            E.discard(key_ab); E.add(e1); E.add(e2)
-            cnts = c2; active.add(s)
-        covered = cnts > 0
-        cov = net.cov(cnts)
-    # 3) detour chords
+            e = cand[best_k]
+            E.add(e); inE[best_k] = True
+            counts += net.mask(Q, e[0], e[1])
+            active[e[0]] = True; active[e[1]] = True
+        cov = float(pw[counts > 0].sum() / net.tot)
+    return Q, E, active
+
+def detour_chords(Q, E, pk, det_t, active, cand):
+    """Greedily add straight chords (peak pairs + active-active candidate edges) that
+    reduce the mean peak-pair detour per km until detour <= det_t."""
+    n = len(Q)
     detp = list(range(pk))
-    straight = net.pdist
+    straight = cdist(Q[:pk], Q[:pk])
     iu = np.triu_indices(pk, 1)
-    straight_pairs = straight[iu]
-    ssum = float(straight_pairs.sum())
+    spairs = straight[iu]
+    ssum = float(spairs.sum())
     E = sorted(E)
 
     def metric_dist(Ecur):
@@ -383,49 +418,143 @@ def build_network(net, Q, pk, cov_t, det_t, ncand_edges, seed, use_splits):
         rows, cols = [], []
         for a, b in Ecur:
             rows += [a, b]; cols += [b, a]
-        n = len(Q)
         G = csr_matrix((np.repeat(lengths, 2), (rows, cols)), shape=(n, n))
         return dijkstra(G, directed=False, indices=detp)
 
     D = metric_dist(E)
-    det = float(np.mean(D[:, detp][iu] / straight_pairs))
-    chord_cands = set((a, b) for a in range(pk) for b in range(a + 1, pk))
-    for (a, b) in ncand_edges:
-        if a in active and b in active:
-            chord_cands.add((a, b))
-    chord_cands = sorted(chord_cands)
+    det = float(np.mean(D[:, detp][iu] / spairs))
+    seen = set()
+    cl = []
+    for a in range(pk):
+        for b in range(a + 1, pk):
+            seen.add((a, b)); cl.append((a, b))
+    for (a, b) in cand:
+        if active[a] and active[b] and (a, b) not in seen and a != b:
+            seen.add((a, b)); cl.append((a, b))
+    chords = np.array(cl, np.int32) if cl else np.zeros((0, 2), np.int32)
+    Ls = np.array([math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]) for a, b in cl], float)
+    Ls[Ls < 1e-9] = 1e-9
     poly = 0
-    while det > det_t - 1e-4 and poly < 160:
-        best = None
+    while det > det_t - 1e-4 and poly < 300 and len(chords):
         Eset = set(E)
+        ev = np.array([(int(a), int(b)) not in Eset for a, b in chords.tolist()], bool)
         baseM = D[:, detp]
-        for (a, b) in chord_cands:
-            if (a, b) in Eset:
+        best = None
+        ch = max(1, 400000 // max(1, pk * pk))
+        for st0 in range(0, len(chords), ch):
+            idx = np.arange(st0, min(len(chords), st0 + ch))
+            idx = idx[ev[idx]]
+            if len(idx) == 0:
                 continue
-            L = math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1])
-            newM = np.minimum(baseM, np.minimum(D[:, a][:, None] + L + D[detp, b][None, :],
-                                                D[:, b][:, None] + L + D[detp, a][None, :]))
-            gain = float(np.maximum(0.0, baseM[iu] - newM[iu]).sum() / ssum)
+            A = chords[idx, 0]; B = chords[idx, 1]; L = Ls[idx]
+            Da = D[:, A].T; Db = D[:, B].T
+            newM = np.minimum(baseM[None], np.minimum(Da[:, :, None] + L[:, None, None] + Db[:, None, :],
+                                                      Db[:, :, None] + L[:, None, None] + Da[:, None, :]))
+            gain = np.maximum(0.0, baseM[None] - newM)[:, iu[0], iu[1]].sum(1) / ssum
             sc = gain / L
-            if gain > 0 and (best is None or sc > best[0]):
-                best = (sc, (a, b), gain, L)
+            k = int(np.argmax(sc))
+            if sc[k] > 0 and (best is None or sc[k] > best[0]):
+                best = (float(sc[k]), int(A[k]), int(B[k]))
         if best is None:
             break
-        _, e, gain, L = best
+        _, a, b = best
+        e = (a, b) if a < b else (b, a)
         E = sorted(E + [e])
         D = metric_dist(E)
-        det = float(np.mean(D[:, detp][iu] / straight_pairs))
+        det = float(np.mean(D[:, detp][iu] / spairs))
         poly += 1
-    return Q, E
+    return E
 
 
 # ----------------------------------------------------------------------------------------------
-# pruning: shortcut, relocate, remove
+# pruning: line-search relocation, shortcut, remove
 # ----------------------------------------------------------------------------------------------
 def feasible(st, cov_t, det_t, cut_t):
     return (st["people_near"] >= cov_t - 1e-9 and st["mean_detour"] <= det_t + 1e-9
             and st["cut_off_share"] <= cut_t + 1e-9)
 
+
+def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
+    """Slide each Steiner node toward the geometric median of its neighbours as far as
+    coverage allows (binary-search line search). Degree-2/1 moves never increase any
+    path length; higher-degree moves are accepted only if all constraints hold."""
+    Q = Q.copy()
+    n = len(Q)
+    detp = list(range(pk))
+    for ps in range(max_passes):
+        counts = net.counts(Q, E)
+        adj = [[] for _ in range(n)]
+        for a, b in E:
+            adj[a].append(b); adj[b].append(a)
+        moved = 0
+        for s in range(pk, n):
+            nbrs = adj[s]
+            if not nbrs:
+                continue
+            pts = Q[nbrs]
+            x = Q[s].copy()
+            if len(nbrs) == 1:
+                tgt = pts[0].copy()
+            else:
+                tgt = x.copy()
+                for _ in range(15):
+                    d = np.maximum(np.hypot(*(pts - tgt).T), 1e-6)
+                    tgt = (pts / d[:, None]).sum(0) / (1.0 / d).sum()
+            dv = tgt - x
+            if float(np.hypot(*dv)) < 1e-4:
+                continue
+            oldm = [net.mask(Q, s, nb) for nb in nbrs]
+            base = counts.copy()
+            for m in oldm:
+                base -= m
+            L0 = sum(math.dist(Q[s], Q[nb]) for nb in nbrs)
+
+            def ok(t):
+                Q2 = Q.copy(); Q2[s] = x + t * dv
+                net.invalidate(s)
+                c2 = base.copy()
+                for nb in nbrs:
+                    c2 += net.mask(Q2, s, nb)
+                return c2, net.cov(c2), Q2
+
+            c2, cv, Q2 = ok(1.0)
+            best_t = 1.0 if cv >= cov_t - 1e-12 else 0.0
+            if best_t == 0.0:
+                lo, hi = 0.0, 1.0
+                for _ in range(14):
+                    mid = 0.5 * (lo + hi)
+                    _, cv, _ = ok(mid)
+                    if cv >= cov_t - 1e-12:
+                        lo = mid
+                    else:
+                        hi = mid
+                best_t = lo
+                net.invalidate(s)
+            acc = False
+            if best_t > 0.02:
+                c2, cv, Q2 = ok(best_t)
+                if cv >= cov_t - 1e-12:
+                    L1 = sum(math.dist(Q2[s], Q[nb]) for nb in nbrs)
+                    if L1 < L0 - 1e-4:
+                        if len(nbrs) <= 2:
+                            acc = True
+                        else:
+                            st = net.metrics(Q2, E, detp, c2)
+                            if feasible(st, cov_t, det_t, cut_t):
+                                acc = True
+                    if acc:
+                        Q = Q2; counts = c2; moved += 1
+                    else:
+                        net.invalidate(s)
+                else:
+                    net.invalidate(s)
+            else:
+                net.invalidate(s)
+        if moved == 0:
+            break
+    Q2 = Q
+    counts = net.counts(Q2, E)
+    return Q2, E, counts
 
 def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
     detp = list(range(pk))
@@ -538,8 +667,6 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
             break
     return Q, E, st
 
-
-# ----------------------------------------------------------------------------------------------
 def compress(Q, E, pk):
     """Keep peaks and nodes used by E; remap indices. Peaks stay 0..pk-1 in order."""
     used = set(range(pk))
@@ -557,21 +684,22 @@ def solve(people, peaks):
     P = np.asarray(peaks, float)
     pk = len(P)
     best = None  # (feasible, length, Q, E, st)
-    for (ncand, spacing, seed, splits) in CONFIGS:
+    for (ncand, spacing, radius, seed, splits) in CONFIGS:
         net = Net(X, P)
         S = pick_steiner(X, P, ncand, spacing)
         Q = np.vstack([P, S]) if len(S) else P.copy()
-        cand_edges = delaunay_edges(Q)
-        Q, E = build_network(net, Q, pk, COV_T, DET_T, cand_edges, seed, splits)
+        cand = cand_edges(Q, radius)
+        Q, E, active = build_network(net, Q, pk, COV_T, DET_T, cand, seed, splits)
+        E = detour_chords(Q, E, pk, DET_T, active, cand)
         Q, E, st = prune(net, Q, E, pk, COV_T, DET_T, CUT_T)
+        for _ in range(2):
+            Q, E, counts = refine_reloc(net, Q, E, pk, COV_T, DET_T, CUT_T)
+            Q, E, st = prune(net, Q, E, pk, COV_T, DET_T, CUT_T)
         ok = feasible(st, COV_T, DET_T, CUT_T)
         key = (0 if ok else 1, st["length_km"])
         if best is None or key < best[0]:
             best = (key, Q.copy(), list(E), st, ok)
     _, Q, E, st, ok = best
-    if not ok:
-        # fallback: try to at least satisfy cut-off and coverage by adding a dense-cover loop?
-        pass
     Q, E = compress(Q, E, pk)
     return Q, E
 
