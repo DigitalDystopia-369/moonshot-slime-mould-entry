@@ -43,11 +43,11 @@ CONFIGS = [
     # tour_pool_rank None -> the seed's own TSP tour; r -> the r-th shortest tour of tour_pool()
     # (ranks are clamped to the pool size, which varies per city)
     # gap_km (optional, default 4.0) = longest chord between two existing edges in detour_chords2
-    (1800, 0.45, 3.0, 1, True, 55),          # berlin 520.00   (ranks 1..95 swept at 1800/0.45)
-    (2000, 0.42, 3.0, 2, True, 34, 12.0),    # vienna 474.97   (gap 12.0; ranks swept at gap 12)
+    (2600, 0.38, 3.0, 1, True, 55),          # berlin 518.16   (density screen at rank 55)
+    (2400, 0.40, 3.0, 2, True, 34, 12.0),    # vienna 474.24   (gap 12.0; density screen at rank 34)
     (1800, 0.45, 3.0, 1, True, 2),           # seoul 755.65    (ranks 1..45 swept at 1800/0.45)
     (1800, 0.45, 3.0, 6, True, 6),           # madrid 508.80   (ranks 0..32 swept at 1800/0.45)
-    (1800, 0.45, 3.0, 2, True, 9),           # warsaw 594.70   (ranks 0..95 swept at 1800/0.45)
+    (4000, 0.32, 3.0, 2, True, 9),           # warsaw 587.18   (density screen at rank 9)
     (1800, 0.45, 3.0, 1, True, None),        # backup: seed-1 own TSP tour (it8/it9 seoul winner 758.16)
 ]
 
