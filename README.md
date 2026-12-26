@@ -85,12 +85,14 @@ Shanghai, Jakarta, Bangkok, Cairo, São Paulo, Mexico City, Bogotá, Lagos) — 
 configuration self-enforces COV_T = 0.878, DET_T = 1.35 and cut-off 0 on all peaks. The
 only inherent failure is Bogotá (real mean detour 1.06, below the 1.35 target).
 
-Re-run of all 23 extra cities with this entry (`tmp/it8/res_extra8.jsonl`): **22/23 pass**
+Re-run of all 23 extra cities with this entry (`tmp/it9/res_extra9.jsonl`): **22/23 pass**
 (only Bogotá fails); the 10 hidden-like cities (3–13M people, >=20 counted peaks) all pass
-with mean score **71.2** (71.1 in iteration 7, 71.3 in iteration 6). Closest margins:
-Hong Kong coverage +0.012 (0.878 vs 0.866), Tokyo detour +0.044 (1.354 vs 1.398) and
-Tokyo cut-off +0.005 — the same as iteration 7. Sydney −2.8 km, Istanbul −2.3 km and
-Lagos −1.0 km got shorter than iteration 7; Osaka +5.9 km, Buenos Aires +2.0 km longer
-(both still pass with wide margins). Slowest extras under 5-way load on this 12-core box:
-Jakarta 734 s, Tokyo 696 s (cities outside the hidden range or at its top edge); in the
-official run Seoul took 429 s on two worker processes (449 s in iteration 7).
+with mean score **71.0** (71.2 in iteration 8, 71.1 in iteration 7, 71.3 in iteration 6).
+Closest margins are unchanged from iteration 8: Hong Kong coverage +0.012 (0.878 vs 0.866),
+Tokyo detour +0.044 (1.354 vs 1.398) and Tokyo cut-off +0.005 — Hong Kong (291.7 km) and
+Tokyo (872.0 km) give identical results. Deeper pool ranks shortened London
+−12.7 km, Lagos −6.2, Melbourne −3.5, São Paulo −1.3 and Singapore −0.9; Toronto +2.9 km
+(still passes with detour 1.346) and Shanghai +0.4 km; the other 16 cities are identical.
+Slowest extras under 5-way load on this 12-core box: Tokyo 648 s, Jakarta 566 s (cities
+outside the hidden range or at its top edge); in the official run Seoul took 403 s on two
+worker processes (429 s in iteration 8).
