@@ -22,7 +22,7 @@ Recipe
 
 All arithmetic is deterministic (fixed seeds, fixed step counts, no clocks).
 """
-import sys, json, math
+import sys, os, json, math
 import numpy as np
 from scipy.spatial import Delaunay, cKDTree
 from scipy.spatial.distance import cdist
@@ -39,6 +39,8 @@ CONFIGS = [
     # (n_candidates, spacing_km, radius_km, seed, use_splits)
     (1500, 0.55, 3.0, 2, True),
     (1800, 0.45, 3.0, 1, True),
+    (1800, 0.45, 3.0, 2, True),
+    (1800, 0.45, 3.0, 3, True),
 ]
 
 # ----------------------------------------------------------------------------------------------
@@ -53,6 +55,8 @@ class Net:
         self.P = np.asarray(P, float)
         self.pk = len(self.P)
         self.pdist = cdist(self.P, self.P)
+        self._iu = np.triu_indices(self.pk, 1)
+        self._spd = self.pdist[self._iu]
         self._mcache = {}
         self._nkeys = {}
 
@@ -132,12 +136,8 @@ class Net:
         rows = np.concatenate([ea, eb]); cols = np.concatenate([eb, ea])
         G = csr_matrix((np.concatenate([lengths, lengths]), (rows, cols)), shape=(n, n))
         dist = dijkstra(G, directed=False, indices=detp)
-        det = 0.0; cnt = 0
-        for i in range(len(detp)):
-            for j in range(i + 1, len(detp)):
-                det += dist[i, detp[j]] / self.pdist[detp[i], detp[j]]
-                cnt += 1
-        mean_detour = det / cnt
+        sub = dist[:, detp]
+        mean_detour = float(np.mean(sub[self._iu] / self._spd))
         cut = self._cut(n, E, lengths, detp, adj, order)
         return {"length_km": length, "people_near": cov, "mean_detour": mean_detour, "cut_off_share": cut}
 
@@ -830,6 +830,10 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
                 x = (pts / d[:, None]).sum(0) / (1.0 / d).sum()
             if math.hypot(x[0] - Q[s, 0], x[1] - Q[s, 1]) < 1e-4:
                 continue
+            Lold = sum(math.hypot(Q[s, 0] - Q[nb, 0], Q[s, 1] - Q[nb, 1]) for nb in nbrs)
+            Lnew = sum(math.hypot(x[0] - Q[nb, 0], x[1] - Q[nb, 1]) for nb in nbrs)
+            if Lnew >= Lold - 1e-4:
+                continue
             Q2 = Q.copy(); Q2[s] = x
             oldm = [net.mask(Q, s, nb) for nb in nbrs]
             net.invalidate(s)
@@ -922,18 +926,46 @@ def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=T
     return Q, E, st
 
 
+def _solve_config(job):
+    X, P, cfg, interior, gap = job
+    ncand, spacing, radius, seed, splits = cfg
+    Q, E, st = run_config(X, P, COV_T, DET_T, CUT_T, ncand, spacing, radius, seed, splits, interior, gap)
+    ok = feasible(st, COV_T, DET_T, CUT_T)
+    return (0 if ok else 1, float(st["length_km"]), Q, E)
+
+
+def _solve_all(jobs):
+    """Run the configs two at a time (the box has 2 processors); results in config order."""
+    nw = min(2, len(jobs))
+    if nw > 1:
+        try:
+            from concurrent.futures import ProcessPoolExecutor
+            import multiprocessing as mp
+            ctx = None
+            if hasattr(os, "fork"):
+                try:
+                    ctx = mp.get_context("fork")
+                except Exception:
+                    ctx = None
+            with ProcessPoolExecutor(max_workers=nw, mp_context=ctx) as ex:
+                return list(ex.map(_solve_config, jobs))
+        except Exception:
+            pass
+    return [_solve_config(j) for j in jobs]
+
+
 def solve(people, peaks, interior=True, gap=4.0):
     X = np.asarray(people, float)
     P = np.asarray(peaks, float)
     pk = len(P)
-    best = None  # (feasible, length, Q, E, st)
-    for (ncand, spacing, radius, seed, splits) in CONFIGS:
-        Q, E, st = run_config(X, P, COV_T, DET_T, CUT_T, ncand, spacing, radius, seed, splits, interior, gap)
-        ok = feasible(st, COV_T, DET_T, CUT_T)
-        key = (0 if ok else 1, st["length_km"])
+    jobs = [(X, P, cfg, interior, gap) for cfg in CONFIGS]
+    results = _solve_all(jobs) if len(jobs) > 1 else [_solve_config(jobs[0])]
+    best = None  # (key, Q, E)
+    for (ko, length, Q, E) in results:   # config order: ties keep the earlier config
+        key = (ko, length)
         if best is None or key < best[0]:
-            best = (key, Q.copy(), list(E), st, ok)
-    _, Q, E, st, ok = best
+            best = (key, Q, E)
+    Q, E = best[1], best[2]
     Q, E = compress(Q, E, pk)
     return Q, E
 
