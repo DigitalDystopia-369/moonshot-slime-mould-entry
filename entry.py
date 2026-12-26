@@ -4,8 +4,10 @@ Reads city.json (people + peaks), writes network.json (nodes, links, peaks).
 
 Recipe
 ------
-1. Span all peaks with a short 2-edge-connected skeleton: an improved nearest-neighbour
-   2-opt/relocate TSP tour over the peaks (a cycle is bridgeless, so no peak can be cut off).
+1. Span all peaks with a short 2-edge-connected skeleton: a tour over the peaks (a cycle is
+   bridgeless, so no peak can be cut off) taken either from a deterministic pool of short
+   tours (nearest neighbour from every start, each polished by 2-opt + Or-opt + relocation,
+   then double-bridge kicks; ranked by length) or from the configuration's own seed TSP.
 2. Cover people: candidate nodes are the densest 1 km population cells (spread by a minimum
    spacing); candidate edges are their Delaunay triangulation plus all pairs within RADIUS.
    Greedily add the edge (or bend an existing edge through a nearby candidate cell) with the
@@ -18,7 +20,8 @@ Recipe
    geometric median of their neighbours as far as coverage allows (line search), (c) remove
    the edge with the smallest slack-normalised harm per km saved while keeping all
    constraints. Alternate line-search relocation and removal until nothing changes.
-5. Run six deterministic candidate configurations and keep the shortest feasible network.
+5. Run six deterministic candidate configurations (candidate density x skeleton tour) and
+   keep the shortest feasible network.
 
 All arithmetic is deterministic (fixed seeds, fixed step counts, no clocks).
 """
@@ -36,13 +39,14 @@ EPS = 1e-9
 R_COV = 0.9975     # conservative 1 km radius so the kit's sampled scorer agrees
 
 CONFIGS = [
-    # (n_candidates, spacing_km, radius_km, seed, use_splits)
-    (1500, 0.55, 3.0, 2, True),
-    (1800, 0.45, 3.0, 1, True),
-    (1800, 0.45, 3.0, 2, True),
-    (1800, 0.45, 3.0, 3, True),
-    (1800, 0.45, 3.0, 6, True),
-    (2000, 0.42, 3.0, 6, True),
+    # (n_candidates, spacing_km, radius_km, seed, use_splits, tour_pool_rank)
+    # tour_pool_rank None -> the seed's own TSP tour; r -> the r-th shortest tour of tour_pool()
+    (1800, 0.45, 3.0, 2, True, 1),
+    (2000, 0.42, 3.0, 6, True, 1),
+    (1800, 0.45, 3.0, 1, True, None),
+    (1800, 0.45, 3.0, 2, True, None),
+    (1800, 0.45, 3.0, 1, True, 0),
+    (2000, 0.42, 3.0, 6, True, None),
 ]
 
 # ----------------------------------------------------------------------------------------------
@@ -316,6 +320,78 @@ def tsp_tour(P, seed=1, restarts=6):
     return best[1]
 
 
+def _or_opt(D, tour, maxseg=3):
+    """Or-opt: move a segment of 1..maxseg consecutive nodes to the best other position."""
+    improved = True
+    while improved:
+        improved = False
+        n = len(tour)
+        for sl in range(1, maxseg + 1):
+            for i in range(n):
+                if i + sl > n:
+                    continue
+                seg = tour[i:i + sl]
+                a = tour[(i - 1) % n]; b = tour[(i + sl) % n]
+                rem = D[a, seg[0]] + D[seg[-1], b] - D[a, b]
+                rest = tour[:i] + tour[i + sl:]
+                m = len(rest)
+                for j in range(m):
+                    p = rest[j]; q = rest[(j + 1) % m]
+                    add = D[p, seg[0]] + D[seg[-1], q] - D[p, q]
+                    if add < rem - 1e-9:
+                        tour = rest[:j + 1] + seg + rest[j + 1:]
+                        improved = True
+                        break
+                if improved:
+                    break
+            if improved:
+                break
+    return tour
+
+
+def _tour_len(D, t):
+    n = len(t)
+    return float(sum(D[t[i], t[(i + 1) % n]] for i in range(n)))
+
+
+def tour_pool(P, ils=400):
+    """Deterministic pool of distinct short peak tours: nearest-neighbour from every start,
+    each polished by 2-opt + Or-opt + node relocation, then `ils` double-bridge kicks.
+    Returns tours sorted by (length, tour) so rank r is reproducible."""
+    n = len(P)
+    D = cdist(P, P)
+    rng = np.random.default_rng(12345)
+    found = {}
+
+    def add(tour):
+        tour = _two_opt(D, tour)
+        while True:
+            L0 = _tour_len(D, tour)
+            tour = _or_opt(D, tour)
+            tour = _two_opt(D, tour)
+            if _tour_len(D, tour) >= L0 - 1e-9:
+                break
+        L = _tour_len(D, tour)
+        key = tuple(sorted((min(tour[i], tour[(i + 1) % n]), max(tour[i], tour[(i + 1) % n]))
+                           for i in range(n)))
+        if key not in found or L < found[key][0] - 1e-9:
+            found[key] = (L, list(tour))
+
+    for s in range(n):
+        unv = set(range(n)); unv.discard(s); tour = [s]; cur = s
+        while unv:
+            nxt = min(unv, key=lambda j: D[cur, j])
+            tour.append(nxt); unv.discard(nxt); cur = nxt
+        add(tour)
+    for _ in range(ils):
+        best = min(found.values(), key=lambda x: x[0])
+        tour = list(best[1])
+        cuts = sorted(rng.choice(np.arange(1, n), size=3, replace=False).tolist())
+        a, b, c = cuts
+        add(tour[:a] + tour[b:c] + tour[a:b] + tour[c:])
+    return sorted(found.values(), key=lambda x: (round(x[0], 9), x[1]))
+
+
 # ----------------------------------------------------------------------------------------------
 # candidate nodes / edges
 # ----------------------------------------------------------------------------------------------
@@ -354,13 +430,13 @@ def cand_edges(Q, radius):
 # ----------------------------------------------------------------------------------------------
 # construction
 # ----------------------------------------------------------------------------------------------
-def build_network(net, Q, pk, cov_t, det_t, cand, seed, use_splits):
+def build_network(net, Q, pk, cov_t, det_t, cand, seed, use_splits, tour=None):
     P = Q[:pk]
     pw = net.pw
     ncell = len(pw)
     n = len(Q)
-    # 1) TSP tour over peaks
-    tour = tsp_tour(P, seed=seed)
+    # 1) peak skeleton: a tour from the deterministic pool, or the seed's own TSP tour
+    tour = list(tour) if tour is not None else tsp_tour(P, seed=seed)
     E = set()
     for i in range(len(tour)):
         a, b = tour[i], tour[(i + 1) % len(tour)]
@@ -980,13 +1056,13 @@ def compress(Q, E, pk):
     return Q2, E2
 
 
-def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=True, interior=True, gap=4.0):
+def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=True, interior=True, gap=4.0, tour=None):
     pk = len(P)
     net = Net(X, P)
     S = pick_steiner(X, P, ncand, spacing)
     Q = np.vstack([P, S]) if len(S) else P.copy()
     cand = cand_edges(Q, radius)
-    Q, E, active = build_network(net, Q, pk, cov_t, det_t, cand, seed, splits)
+    Q, E, active = build_network(net, Q, pk, cov_t, det_t, cand, seed, splits, tour)
     if interior:
         Q, E = detour_chords2(Q, sorted(E), pk, det_t, active, cand, max_pairs_gap=gap)
     else:
@@ -1001,9 +1077,9 @@ def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=T
 
 
 def _solve_config(job):
-    X, P, cfg, interior, gap = job
-    ncand, spacing, radius, seed, splits = cfg
-    Q, E, st = run_config(X, P, COV_T, DET_T, CUT_T, ncand, spacing, radius, seed, splits, interior, gap)
+    X, P, cfg, interior, gap, tour = job
+    ncand, spacing, radius, seed, splits = cfg[:5]
+    Q, E, st = run_config(X, P, COV_T, DET_T, CUT_T, ncand, spacing, radius, seed, splits, interior, gap, tour)
     ok = feasible(st, COV_T, DET_T, CUT_T)
     return (0 if ok else 1, float(st["length_km"]), Q, E)
 
@@ -1032,7 +1108,13 @@ def solve(people, peaks, interior=True, gap=4.0):
     X = np.asarray(people, float)
     P = np.asarray(peaks, float)
     pk = len(P)
-    jobs = [(X, P, cfg, interior, gap) for cfg in CONFIGS]
+    ranks = [cfg[5] for cfg in CONFIGS if len(cfg) > 5 and cfg[5] is not None]
+    pool = tour_pool(P) if ranks else None
+    jobs = []
+    for cfg in CONFIGS:
+        r = cfg[5] if len(cfg) > 5 else None
+        tr = np.asarray(pool[r][1], np.int32) if r is not None else None
+        jobs.append((X, P, cfg, interior, gap, tr))
     results = _solve_all(jobs) if len(jobs) > 1 else [_solve_config(jobs[0])]
     best = None  # (key, Q, E)
     for (ko, length, Q, E) in results:   # config order: ties keep the earlier config
