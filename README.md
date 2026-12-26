@@ -19,22 +19,22 @@ sequentially with the same answer.
 
 ## Practice result (kit `score.py`)
 
-Practice score **83.7** — the real railway is beaten on all three tests in all 5 cities:
+Practice score **83.3** — the real railway is beaten on all three tests in all 5 cities:
 
 | city   | score | track km | real km | people near (ours / real) | detour (ours / real) | cut off (ours / real) | secs |
 |--------|------:|---------:|--------:|---------------------------|----------------------|-----------------------|-----:|
-| berlin |  57.4 |      529 |     922 | 0.878 / 0.642 | 1.326 / 1.498 | 0.000 / 0.035 | 147 |
-| madrid |  71.8 |      510 |     710 | 0.878 / 0.734 | 1.325 / 1.454 | 0.000 / 0.128 | 87 |
-| seoul  |  68.9 |      758 |    1101 | 0.878 / 0.725 | 1.351 / 1.422 | 0.000 / 0.048 | 403 |
-| vienna |  79.0 |      481 |     609 | 0.878 / 0.680 | 1.341 / 1.596 | 0.000 / 0.271 | 100 |
-| warsaw | 141.2 |      595 |     421 | 0.878 / 0.509 | 1.325 / 1.586 | 0.000 / 0.385 | 157 |
+| berlin |  56.4 |      520 |     922 | 0.878 / 0.642 | 1.351 / 1.498 | 0.000 / 0.035 | 155 |
+| madrid |  71.6 |      509 |     710 | 0.878 / 0.734 | 1.335 / 1.454 | 0.000 / 0.128 | 114 |
+| seoul  |  68.7 |      756 |    1101 | 0.878 / 0.725 | 1.353 / 1.422 | 0.000 / 0.048 | 317 |
+| vienna |  78.8 |      480 |     609 | 0.878 / 0.680 | 1.342 / 1.596 | 0.000 / 0.271 |  93 |
+| warsaw | 141.2 |      595 |     421 | 0.878 / 0.509 | 1.325 / 1.586 | 0.000 / 0.385 | 170 |
 
 ## Submission text (1 per line)
 
-Practice score: 83.7 (Berlin 57.4, Madrid 71.8, Seoul 68.9, Vienna 79.0, Warsaw 141.2; real railway beaten on all 3 tests in 5/5 cities).
+Practice score: 83.3 (Berlin 56.4, Madrid 71.6, Seoul 68.7, Vienna 78.8, Warsaw 141.2; real railway beaten on all 3 tests in 5/5 cities).
 The recipe builds a 2-edge-connected skeleton as a short TSP tour through all peaks, then greedily adds edges from a radius-augmented Delaunay graph over the densest 1 km population cells (and bends existing edges through nearby cells) by newly covered people per km, adds direct chords — including between interior points of existing edges, which splits an edge at its best junction — until the mean peak-pair detour is at most 1.35, and prunes with slack-normalised edge removal while sliding each Steiner node toward the geometric median of its neighbours by binary-search line search as far as coverage allows. It targets 0.878 of people within 1 km (checked at a conservative 0.9975 km radius so the kit's 0.05 km-sampled scorer always agrees), mean detour <= 1.35 and zero cut-off share, and returns the shortest feasible network over six fixed deterministic configurations, which are evaluated two at a time in two worker processes (the 2-processor budget).
-The change that saved the most track: widening the search over the deterministic pool of short peak tours (nearest neighbour from every peak start, each polished by 2-opt + Or-opt + node relocation, then double-bridge kicks) and letting configurations take deeper pool ranks (clamped to each city's pool size) instead of only the shortest ones — Warsaw 603 -> 595 km (143.1 -> 141.2), Vienna 481 -> 480.6 km; Berlin 529, Madrid 510 and Seoul 758 keep their earlier best configurations.
-Where I think it will fail: a city whose real railway covers more than ~87.8% of people within 1 km (Hong Kong is the closest case: ours 0.878 vs real 0.866), or has mean detour below ~1.38 or cut-off share below ~0.5% (Tokyo's real detour 1.398 leaves only 0.044 margin); a city whose real network has a very low mean detour (Bogotá 1.06 fails); sprawling low-rail cities where 87.8% coverage needs far more track than the real line (Warsaw 595 km vs 421, Lagos 487 vs 70); and the slowest cities approach the 600 s limit (Seoul 758 km on two processors, 403 s here; a 29M-person city was the slowest extra in earlier iterations).
+The change that saved the most track: sweeping the deterministic pool of short peak tours (nearest neighbour from every peak start, each polished by 2-opt + Or-opt + node relocation, then double-bridge kicks) over many ranks and densities instead of using only the shortest tour — Berlin 529 -> 520 km with pool rank 55, Madrid 510 -> 509 km with rank 6 at 1800/0.45, Seoul 758 -> 756 km with rank 2, Vienna 481 -> 480 -> 479.7 km with rank 34 at 2000/0.42, and Warsaw 603 -> 595 km with rank 9 (the previous iteration's win).
+Where I think it will fail: a city whose real railway covers more than ~87.8% of people within 1 km (Hong Kong is the closest case: ours 0.878 vs real 0.866), or has mean detour below ~1.38 or cut-off share below ~0.5% (Tokyo's real detour 1.398 leaves only 0.044 margin); a city whose real network has a very low mean detour (Bogotá 1.06 fails); sprawling low-rail cities where 87.8% coverage needs far more track than the real line (Warsaw 595 km vs 421, Lagos 479 vs 70); and the slowest cities approach the 600 s limit (Seoul 756 km on two processors, 317 s here and 403 s in the previous iteration; a 29M-person city was the slowest extra in earlier iterations).
 
 ## Method details
 
@@ -62,15 +62,15 @@ Where I think it will fail: a city whose real railway covers more than ~87.8% of
    relocation and removal twice.
 5. **Ensemble** — steps 1–4 are run for six deterministic configurations of
    `(n_candidates, spacing, radius, seed, pool tour rank)`:
-   (1800, 0.45, 3.0, 2, rank 1), (1800, 0.45, 3.0, 2, rank 34), (1800, 0.45, 3.0, 1, own tour),
-   (1800, 0.45, 3.0, 2, rank 9), (1800, 0.45, 3.0, 1, rank 0), (2000, 0.42, 3.0, 6, own tour),
+   (1800, 0.45, 3.0, 1, rank 55), (2000, 0.42, 3.0, 2, rank 34), (1800, 0.45, 3.0, 1, rank 2),
+   (1800, 0.45, 3.0, 6, rank 6), (1800, 0.45, 3.0, 2, rank 9), (1800, 0.45, 3.0, 1, own tour),
    two at a time in two worker processes (the 2-processor budget); the shortest feasible result
    is written (ties keep the earlier configuration). The tour pool costs ~5 s per city and a
    rank is clamped to the pool size (the pool holds 33–96 distinct tours on the practice cities,
    so small cities fall back to their longest-ranked tour for ranks past the end). Winners:
-   rank 34 and rank 1 for Vienna (480.6 / 481.0 km), rank 9 and rank 1 for Warsaw (594.7 /
-   602.8 km), rank 0 for Berlin (529.1 km), the seed-1 tour for Seoul (758.2 km) and the
-   seed-6 tour for Madrid (510.4 km).
+   rank 55 for Berlin (520.0 km), rank 34 at 2000/0.42 for Vienna (479.7 km), rank 2 for Seoul
+   (755.7 km), rank 6 at 1800/0.45 for Madrid (508.8 km), rank 9 for Warsaw (594.7 km); the
+   seed-1 own tour is the sixth (backup) configuration.
 
 The internal evaluator mirrors the kit's `check.py` definitions (1 km segment-distance
 coverage, all-pairs Dijkstra detour, Tarjan-bridge cut-off share), so the recipe can
@@ -85,14 +85,15 @@ Shanghai, Jakarta, Bangkok, Cairo, São Paulo, Mexico City, Bogotá, Lagos) — 
 configuration self-enforces COV_T = 0.878, DET_T = 1.35 and cut-off 0 on all peaks. The
 only inherent failure is Bogotá (real mean detour 1.06, below the 1.35 target).
 
-Re-run of all 23 extra cities with this entry (`tmp/it9/res_extra9.jsonl`): **22/23 pass**
+Re-run of all 23 extra cities with this entry (`tmp/it10/res_extra10.jsonl`): **22/23 pass**
 (only Bogotá fails); the 10 hidden-like cities (3–13M people, >=20 counted peaks) all pass
-with mean score **71.0** (71.2 in iteration 8, 71.1 in iteration 7, 71.3 in iteration 6).
-Closest margins are unchanged from iteration 8: Hong Kong coverage +0.012 (0.878 vs 0.866),
-Tokyo detour +0.044 (1.354 vs 1.398) and Tokyo cut-off +0.005 — Hong Kong (291.7 km) and
-Tokyo (872.0 km) give identical results. Deeper pool ranks shortened London
-−12.7 km, Lagos −6.2, Melbourne −3.5, São Paulo −1.3 and Singapore −0.9; Toronto +2.9 km
-(still passes with detour 1.346) and Shanghai +0.4 km; the other 16 cities are identical.
-Slowest extras under 5-way load on this 12-core box: Tokyo 648 s, Jakarta 566 s (cities
-outside the hidden range or at its top edge); in the official run Seoul took 403 s on two
-worker processes (429 s in iteration 8).
+with mean score **70.8** (71.0 in iteration 9, 71.2 in iteration 8, 71.3 in iteration 6).
+Closest margins: Hong Kong coverage +0.012 (0.878 vs 0.866), Tokyo detour +0.045
+(1.353 vs 1.398) and Tokyo cut-off +0.005 (0 vs 0.0046). Compared with iteration 9 shorter:
+Osaka −11.6 km, Sydney −5.5, Bangkok −4.3, Toronto −3.9, Hong Kong −2.1, Mexico City −2.0,
+São Paulo −1.5, Buenos Aires −1.2; longer: Mumbai +8.6, Tokyo +5.9, New York +4.1,
+Paris +1.9, Cairo +1.9, Shanghai +0.8, Istanbul +0.6, Jakarta +0.6, Delhi +0.5, Lagos +0.3;
+London, Melbourne, Taipei, Singapore and Bogotá are identical.
+Slowest extras under 5-way load on this 12-core box: Tokyo 675 s, Delhi 645 s, Bangkok 526 s
+(cities outside the hidden range or at its top edge); in the official run Seoul took 317 s on
+two worker processes (403 s in iteration 9).

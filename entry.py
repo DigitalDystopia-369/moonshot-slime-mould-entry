@@ -42,12 +42,12 @@ CONFIGS = [
     # (n_candidates, spacing_km, radius_km, seed, use_splits, tour_pool_rank)
     # tour_pool_rank None -> the seed's own TSP tour; r -> the r-th shortest tour of tour_pool()
     # (ranks are clamped to the pool size, which varies per city)
-    (1800, 0.45, 3.0, 2, True, 1),      # vienna 481.05, warsaw 602.80 (the old winners)
-    (1800, 0.45, 3.0, 2, True, 34),     # vienna 480.61
-    (1800, 0.45, 3.0, 1, True, None),   # seoul 758.16
+    (1800, 0.45, 3.0, 1, True, 55),     # berlin 520.00   (ranks 1..95 swept at 1800/0.45)
+    (2000, 0.42, 3.0, 2, True, 34),     # vienna 479.71   (rank 34 swept at 2000/0.42)
+    (1800, 0.45, 3.0, 1, True, 2),      # seoul 755.65    (ranks 1..6 swept at 1800/0.45)
+    (1800, 0.45, 3.0, 6, True, 6),      # madrid 508.80   (rank 6 at 1800/0.45; pool ranks 0..32 @2000/0.42 all worse)
     (1800, 0.45, 3.0, 2, True, 9),      # warsaw 594.70
-    (1800, 0.45, 3.0, 1, True, 0),      # berlin 529.09
-    (2000, 0.42, 3.0, 6, True, None),   # madrid 510.35
+    (1800, 0.45, 3.0, 1, True, None),   # backup: seed-1 own TSP tour (it8/it9 seoul winner 758.16)
 ]
 
 # ----------------------------------------------------------------------------------------------
