@@ -18,7 +18,7 @@ Recipe
    geometric median of their neighbours as far as coverage allows (line search), (c) remove
    the edge with the smallest slack-normalised harm per km saved while keeping all
    constraints. Alternate line-search relocation and removal until nothing changes.
-5. Run several deterministic candidate configurations and keep the shortest feasible network.
+5. Run six deterministic candidate configurations and keep the shortest feasible network.
 
 All arithmetic is deterministic (fixed seeds, fixed step counts, no clocks).
 """
@@ -41,6 +41,8 @@ CONFIGS = [
     (1800, 0.45, 3.0, 1, True),
     (1800, 0.45, 3.0, 2, True),
     (1800, 0.45, 3.0, 3, True),
+    (1800, 0.45, 3.0, 6, True),
+    (2000, 0.42, 3.0, 6, True),
 ]
 
 # ----------------------------------------------------------------------------------------------
@@ -59,24 +61,57 @@ class Net:
         self._spd = self.pdist[self._iu]
         self._mcache = {}
         self._nkeys = {}
+        self.px0 = np.ascontiguousarray(self.px[:, 0])
+        self.px1 = np.ascontiguousarray(self.px[:, 1])
+        self._r2 = R_COV * R_COV
 
     def mask(self, Q, a, b):
         key = (int(a), int(b)) if a < b else (int(b), int(a))
         m = self._mcache.get(key)
         if m is None:
-            p, q = Q[key[0]], Q[key[1]]
-            ab = q - p
-            L2 = float(ab @ ab)
+            i, j = key
+            p0 = Q[i, 0]; p1 = Q[i, 1]
+            abx = Q[j, 0] - p0; aby = Q[j, 1] - p1
+            L2 = abx * abx + aby * aby
             if L2 < 1e-12:
-                m = ((self.px - p) ** 2).sum(1) <= R_COV * R_COV
+                dx = self.px0 - p0; dy = self.px1 - p1
+                m = dx * dx + dy * dy <= self._r2
             else:
-                t = np.clip(((self.px - p) @ ab) / L2, 0.0, 1.0)
-                proj = p + t[:, None] * ab
-                m = ((self.px - proj) ** 2).sum(1) <= R_COV * R_COV
+                dx = self.px0 - p0; dy = self.px1 - p1
+                t = (dx * abx + dy * aby) * (1.0 / L2)
+                np.clip(t, 0.0, 1.0, out=t)
+                rx = dx - t * abx; ry = dy - t * aby
+                m = rx * rx + ry * ry <= self._r2
             self._mcache[key] = m
             self._nkeys.setdefault(key[0], set()).add(key)
             self._nkeys.setdefault(key[1], set()).add(key)
         return m
+
+    def mask_flat_idx(self, Q, ca, cb, B=256):
+        """Sparse index arrays for many candidate edges at once (same masks as mask())."""
+        nce = len(ca)
+        out = [None] * nce
+        p0 = self.px0; p1 = self.px1; r2 = self._r2
+        for s0 in range(0, nce, B):
+            s1 = min(nce, s0 + B)
+            A = ca[s0:s1]; Cc = cb[s0:s1]
+            pa0 = Q[A, 0][:, None]; pa1 = Q[A, 1][:, None]
+            abx = (Q[Cc, 0] - Q[A, 0])[:, None]; aby = (Q[Cc, 1] - Q[A, 1])[:, None]
+            L2 = abx * abx + aby * aby
+            dx = p0[None, :] - pa0; dy = p1[None, :] - pa1
+            t = (dx * abx + dy * aby) * (1.0 / np.maximum(L2, 1e-12))
+            np.clip(t, 0.0, 1.0, out=t)
+            rx = dx - t * abx; ry = dy - t * aby
+            Mm = rx * rx + ry * ry <= r2
+            for r in range(s1 - s0):
+                key = (int(A[r]), int(Cc[r]))
+                row = Mm[r].copy()
+                self._mcache[key] = row
+                self._nkeys.setdefault(key[0], set()).add(key)
+                self._nkeys.setdefault(key[1], set()).add(key)
+                out[s0 + r] = np.flatnonzero(row).astype(np.int32)
+        return out
+
 
     def invalidate(self, s):
         ks = self._nkeys.pop(s, None)
@@ -344,12 +379,10 @@ def build_network(net, Q, pk, cov_t, det_t, cand, seed, use_splits):
     clen = np.array([math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]) for a, b in cand], float)
     clen[clen < 1e-9] = 1e-9
     cpos = {e: k for k, e in enumerate(cand)}
-    flat_parts = []
+    flat_parts = net.mask_flat_idx(Q, ca, cb) if nce else []
     offs = np.zeros(nce + 1, np.int64)
-    for k, e in enumerate(cand):
-        idx = np.flatnonzero(net.mask(Q, e[0], e[1])).astype(np.int32)
-        flat_parts.append(idx)
-        offs[k + 1] = offs[k] + len(idx)
+    for k in range(nce):
+        offs[k + 1] = offs[k] + len(flat_parts[k])
     flat = np.concatenate(flat_parts) if flat_parts else np.zeros(0, np.int32)
     eid = np.repeat(np.arange(nce, dtype=np.int32), offs[1:] - offs[:-1])
     inE = np.zeros(nce, bool)
@@ -792,6 +825,7 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
             adj[a].append(b); adj[b].append(a)
         return adj
 
+    forb = set()   # edges whose removal is infeasible while only edges are removed and nodes stay put
     for rnd in range(max_rounds):
         changed = False
         # ---- shortcut degree-2 Steiner nodes ----
@@ -811,14 +845,18 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
                 if key not in E2:
                     E2.append(key)
                     counts2 = counts2 + net.mask(Q, key[0], key[1])
+                if net.cov(counts2) < cov_t - 1e-9:
+                    continue
                 s2 = net.metrics(Q, E2, detp, counts2)
                 if s2["length_km"] < st["length_km"] - 1e-4 and feasible(s2, cov_t, det_t, cut_t):
                     E = E2; counts = counts2; st = s2; changed = True; did = True
+                    forb.clear()
                     break
             if not did:
                 break
         # ---- relocate Steiner nodes to geometric median of neighbours ----
         adj = build_adj()
+        moved_any = False
         for s in range(pk, len(Q)):
             nbrs = adj[s]
             if not nbrs:
@@ -845,10 +883,14 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
                 counts2 += mm
             s2 = net.metrics(Q2, E, detp, counts2)
             if s2["length_km"] < st["length_km"] - 1e-4 and feasible(s2, cov_t, det_t, cut_t):
-                Q = Q2; counts = counts2; st = s2; changed = True
+                Q = Q2; counts = counts2; st = s2; changed = True; moved_any = True
             else:
                 net.invalidate(s)
+        if moved_any:
+            forb.clear()
         # ---- removal pass ----
+        n = len(Q)
+        deg = [len(adj[s]) for s in range(n)]
         one = counts == 1
         masks = [net.mask(Q, a, b) for a, b in E]
         dCov = np.array([float(net.pw[one & m].sum() / net.tot) for m in masks])
@@ -856,14 +898,28 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
         slack_c = max(st["people_near"] - cov_t, 1e-9)
         slack_d = max(det_t - st["mean_detour"], 1e-9)
         det_now = st["mean_detour"]
+
+        def is_leaf(k):
+            a, b = E[k]
+            return (a >= pk and deg[a] == 1) or (b >= pk and deg[b] == 1)
+
         cand = []
         for k in range(len(E)):
+            if E[k] in forb:
+                continue
             counts2 = counts - masks[k]
             if net.cov(counts2) < cov_t - 1e-9:
+                forb.add(E[k])
+                continue
+            if is_leaf(k) and det_now <= det_t + 1e-9 and st["cut_off_share"] <= cut_t + 1e-9:
+                # a leaf spur (no peak on it): coverage is the only binding test
+                harm = dCov[k] / slack_c
+                cand.append((harm / (lengths[k] + 1e-9), k))
                 continue
             E2 = E[:k] + E[k + 1:]
             s2 = net.metrics(Q, E2, detp, counts2)
             if not feasible(s2, cov_t, det_t, cut_t):
+                forb.add(E[k])
                 continue
             dDet = max(0.0, s2["mean_detour"] - det_now)
             harm = dCov[k] / slack_c + dDet / slack_d
@@ -871,11 +927,27 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
         cand.sort(key=lambda x: (x[0], x[1]))
         dead = set(); E0 = list(E)
         for _, k in cand:
-            E2 = [e for j, e in enumerate(E0) if j not in dead and j != k]
+            if E0[k] in forb:
+                continue
             counts2 = counts - masks[k]
+            if net.cov(counts2) < cov_t - 1e-9:
+                forb.add(E0[k])
+                continue
+            if is_leaf(k) and st["mean_detour"] <= det_t + 1e-9 and st["cut_off_share"] <= cut_t + 1e-9:
+                a, b = E0[k]
+                dead.add(k); counts = counts2; changed = True
+                deg[a] -= 1; deg[b] -= 1
+                st = {"length_km": st["length_km"] - float(lengths[k]), "people_near": net.cov(counts2),
+                      "mean_detour": st["mean_detour"], "cut_off_share": st["cut_off_share"]}
+                continue
+            E2 = [e for j, e in enumerate(E0) if j not in dead and j != k]
             s2 = net.metrics(Q, E2, detp, counts2)
             if feasible(s2, cov_t, det_t, cut_t):
+                a, b = E0[k]
                 dead.add(k); counts = counts2; st = s2; changed = True
+                deg[a] -= 1; deg[b] -= 1
+            else:
+                forb.add(E0[k])
         E = [e for j, e in enumerate(E0) if j not in dead]
         # drop edges that got detached from the peak component
         adj2 = [[] for _ in range(len(Q))]
@@ -919,10 +991,12 @@ def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=T
         Q, E = detour_chords2(Q, sorted(E), pk, det_t, active, cand, max_pairs_gap=gap)
     else:
         E = detour_chords(Q, sorted(E), pk, det_t, active, cand)
-    Q, E, st = prune(net, Q, E, pk, cov_t, det_t, cut_t)
+    Q, E = compress(Q, list(E), pk)
+    net2 = Net(X, P)
+    Q, E, st = prune(net2, Q, E, pk, cov_t, det_t, cut_t)
     for _ in range(2):
-        Q, E, counts = refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t)
-        Q, E, st = prune(net, Q, E, pk, cov_t, det_t, cut_t)
+        Q, E, counts = refine_reloc(net2, Q, E, pk, cov_t, det_t, cut_t)
+        Q, E, st = prune(net2, Q, E, pk, cov_t, det_t, cut_t)
     return Q, E, st
 
 
