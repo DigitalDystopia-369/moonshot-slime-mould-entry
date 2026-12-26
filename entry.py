@@ -41,12 +41,13 @@ R_COV = 0.9975     # conservative 1 km radius so the kit's sampled scorer agrees
 CONFIGS = [
     # (n_candidates, spacing_km, radius_km, seed, use_splits, tour_pool_rank)
     # tour_pool_rank None -> the seed's own TSP tour; r -> the r-th shortest tour of tour_pool()
-    (1800, 0.45, 3.0, 2, True, 1),
-    (2000, 0.42, 3.0, 6, True, 1),
-    (1800, 0.45, 3.0, 1, True, None),
-    (1800, 0.45, 3.0, 2, True, None),
-    (1800, 0.45, 3.0, 1, True, 0),
-    (2000, 0.42, 3.0, 6, True, None),
+    # (ranks are clamped to the pool size, which varies per city)
+    (1800, 0.45, 3.0, 2, True, 1),      # vienna 481.05, warsaw 602.80 (the old winners)
+    (1800, 0.45, 3.0, 2, True, 34),     # vienna 480.61
+    (1800, 0.45, 3.0, 1, True, None),   # seoul 758.16
+    (1800, 0.45, 3.0, 2, True, 9),      # warsaw 594.70
+    (1800, 0.45, 3.0, 1, True, 0),      # berlin 529.09
+    (2000, 0.42, 3.0, 6, True, None),   # madrid 510.35
 ]
 
 # ----------------------------------------------------------------------------------------------
@@ -1113,6 +1114,8 @@ def solve(people, peaks, interior=True, gap=4.0):
     jobs = []
     for cfg in CONFIGS:
         r = cfg[5] if len(cfg) > 5 else None
+        if r is not None:
+            r = min(r, len(pool) - 1)   # small cities have shorter pools
         tr = np.asarray(pool[r][1], np.int32) if r is not None else None
         jobs.append((X, P, cfg, interior, gap, tr))
     results = _solve_all(jobs) if len(jobs) > 1 else [_solve_config(jobs[0])]
