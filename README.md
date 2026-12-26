@@ -88,15 +88,16 @@ Shanghai, Jakarta, Bangkok, Cairo, São Paulo, Mexico City, Bogotá, Lagos) — 
 configuration self-enforces COV_T = 0.878, DET_T = 1.35 and cut-off 0 on all peaks. The
 only inherent failure is Bogotá (real mean detour 1.06, below the 1.35 target).
 
-Re-run of all 23 extra cities with this entry (`tmp/it10/res_extra10.jsonl`): **22/23 pass**
+Re-run of all 23 extra cities with this entry (`tmp/it12/res_extra12.jsonl`): **22/23 pass**
 (only Bogotá fails); the 10 hidden-like cities (3–13M people, >=20 counted peaks) all pass
-with mean score **70.8** (71.0 in iteration 9, 71.2 in iteration 8, 71.3 in iteration 6).
-Closest margins: Hong Kong coverage +0.012 (0.878 vs 0.866), Tokyo detour +0.045
-(1.353 vs 1.398) and Tokyo cut-off +0.005 (0 vs 0.0046). Compared with iteration 9 shorter:
-Osaka −11.6 km, Sydney −5.5, Bangkok −4.3, Toronto −3.9, Hong Kong −2.1, Mexico City −2.0,
-São Paulo −1.5, Buenos Aires −1.2; longer: Mumbai +8.6, Tokyo +5.9, New York +4.1,
-Paris +1.9, Cairo +1.9, Shanghai +0.8, Istanbul +0.6, Jakarta +0.6, Delhi +0.5, Lagos +0.3;
-London, Melbourne, Taipei, Singapore and Bogotá are identical.
-Slowest extras under 5-way load on this 12-core box: Tokyo 675 s, Delhi 645 s, Bangkok 526 s
-(cities outside the hidden range or at its top edge); in the official run Seoul took 317 s on
-two worker processes (403 s in iteration 9).
+with mean score **70.7** (70.77 in iteration 11, 70.77 in iteration 10, 71.0 in iteration 9).
+Closest margins: Hong Kong coverage +0.012 (0.878 vs 0.866), Tokyo detour +0.049
+(1.349 vs 1.398) and Tokyo cut-off +0.005 (0 vs 0.0046). Compared with iteration 11 shorter:
+Tokyo −20.9 km (881 → 860, score 44.6 → 43.6), Jakarta −12.0, Mumbai −6.9 (58.9 → 57.8),
+Paris −6.1 (31.0 → 30.7), Shanghai −3.4 (78.5 → 78.1), Melbourne −3.2 (107.9 → 107.3),
+Bangkok −2.3, Cairo −1.9, Lagos −1.8, New York −1.6, Toronto −0.4; longer: São Paulo +2.0
+(147.1 → 147.5), London +0.6 (45.1 → 45.2), Osaka +0.6 (54.1 → 54.2), Istanbul +0.1;
+the other 8 cities are identical.
+Slowest extras under 6-way load on this box: Tokyo 891 s, Delhi 805 s, Bangkok 748 s, Paris
+653 s, London 635 s (cities outside the hidden range or at its top edge); in the official run
+Seoul took 341 s on two worker processes (328 s in iteration 11).
