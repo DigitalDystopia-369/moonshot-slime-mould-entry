@@ -810,17 +810,40 @@ def feasible(st, cov_t, det_t, cut_t):
             and st["cut_off_share"] <= cut_t + 1e-9)
 
 
+ROT_FAN = (
+    (0.9807852804032304, 0.19509032201612825),   # +11.25 deg
+    (0.9807852804032304, -0.19509032201612825),  # -11.25 deg
+    (0.9238795325112867, 0.3826834323650898),    # +22.5 deg
+    (0.9238795325112867, -0.3826834323650898),   # -22.5 deg
+    (0.8314696123025452, 0.5555702330196022),    # +33.75 deg
+    (0.8314696123025452, -0.5555702330196022),   # -33.75 deg
+    (0.7071067811865476, 0.7071067811865476),    # +45 deg
+    (0.7071067811865476, -0.7071067811865476),   # -45 deg
+    (0.5555702330196023, 0.8314696123025452),    # +56.25 deg
+    (0.5555702330196023, -0.8314696123025452),   # -56.25 deg
+    (0.38268343236508984, 0.9238795325112867),   # +67.5 deg
+    (0.38268343236508984, -0.9238795325112867),  # -67.5 deg
+    (0.19509032201612833, 0.9807852804032304),   # +78.75 deg
+    (0.19509032201612833, -0.9807852804032304),  # -78.75 deg
+    (0.0, 1.0),                                  # +90 deg
+    (0.0, -1.0),                                 # -90 deg
+)
+FAN_SCALES = (1.0,)
+
+
 def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
     """Slide each Steiner node toward the geometric median of its neighbours as far as
     coverage allows (binary-search line search).  When the straight path is blocked by
-    the coverage wall, also try the descent direction rotated by +-45 and +-90 degrees
-    (same step scale, shorter radius) and keep the feasible move that shortens the
-    node's total neighbour distance the most.  Degree-2/1 moves never increase any
-    path length; higher-degree moves are accepted only if all constraints hold."""
+    the coverage wall, also try the same descent direction rotated by +-11.25, +-22.5,
+    +-33.75, +-45, +-56.25, +-67.5, +-78.75 and +-90 degrees (full step, scale 1.0),
+    and keep the feasible move that shortens
+    the node's total neighbour distance the most.  When the straight move reaches the
+    unconstrained L1 minimum (step t = 1.0) no rotated direction can beat it, so the fan
+    is skipped.  Degree-2/1 moves never increase any path length; higher-degree moves are
+    accepted only if all constraints hold."""
     Q = Q.copy()
     n = len(Q)
     detp = list(range(pk))
-    ROT = ((0.7071067811865476, 0.7071067811865476), (0.7071067811865476, -0.7071067811865476))
     for ps in range(max_passes):
         counts = net.counts(Q, E)
         adj = [[] for _ in range(n)]
@@ -859,13 +882,13 @@ def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
 
             # candidate move vectors: the median target, then rotations of it
             vecs = [dv]
-            for sc in (0.5, 1.0):
-                for (c_, s_) in ROT:
-                    for sgn in (1.0, -1.0):
-                        vecs.append(np.array([(c_ * dv[0] - sgn * s_ * dv[1]),
-                                              (sgn * s_ * dv[0] + c_ * dv[1])], float) * sc)
-            best = None
-            for v in vecs:
+            for sc in FAN_SCALES:
+                for (c_, s_) in ROT_FAN:
+                    vecs.append(np.array([(c_ * dv[0] - s_ * dv[1]),
+                                          (s_ * dv[0] + c_ * dv[1])], float) * sc)
+            cands = []
+            done = False
+            for k, v in enumerate(vecs):
                 Q2 = Q.copy(); Q2[s] = x + v
                 c2, cv, Q2 = ok(Q2)
                 if cv >= cov_t - 1e-12:
@@ -893,23 +916,39 @@ def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
                     cand = (c2, Q2m)
                 Qb = cand[1]
                 L1 = sum(math.dist(Qb[s], Q[nb]) for nb in nbrs)
-                if L1 < L0 - 1e-4 and (best is None or L1 < best[0]):
-                    best = (L1, t, cand[0], Qb)
-            if best is None:
+                if k == 0 and t >= 1.0:
+                    # the straight move reaches the unconstrained L1 minimum
+                    if len(nbrs) <= 2:
+                        Q = Qb; counts = c2; moved += 1; done = True
+                        break
+                    st = net.metrics(Qb, E, detp, c2)
+                    if feasible(st, cov_t, det_t, cut_t):
+                        Q = Qb; counts = c2; moved += 1; done = True
+                        break
+                if L1 < L0 - 1e-4:
+                    cands.append((L1, t, cand[0], Qb))
+            if done:
+                continue
+            if not cands:
                 net.invalidate(s)
                 continue
-            L1, t, c2, Qb = best
+            cands.sort(key=lambda z: z[0])
             acc = False
             if len(nbrs) <= 2:
+                L1, t, c2, Qb = cands[0]
                 acc = True
             else:
-                st = net.metrics(Qb, E, detp, c2)
-                if feasible(st, cov_t, det_t, cut_t):
-                    acc = True
+                for (L1, t, c2, Qb) in cands:
+                    st = net.metrics(Qb, E, detp, c2)
+                    if feasible(st, cov_t, det_t, cut_t):
+                        acc = True
+                        break
             if acc:
                 net.invalidate(s)
-                Q = Qb; c2b, cvb, _ = ok(Q)
-                counts = c2b; moved += 1
+                Q = Qb
+                c2b, cvb, _ = ok(Q)
+                counts = c2b
+                moved += 1
             else:
                 net.invalidate(s)
         if moved == 0:
@@ -917,6 +956,7 @@ def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
     Q2 = Q
     counts = net.counts(Q2, E)
     return Q2, E, counts
+
 
 def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
     detp = list(range(pk))
