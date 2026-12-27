@@ -812,11 +812,15 @@ def feasible(st, cov_t, det_t, cut_t):
 
 def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
     """Slide each Steiner node toward the geometric median of its neighbours as far as
-    coverage allows (binary-search line search). Degree-2/1 moves never increase any
+    coverage allows (binary-search line search).  When the straight path is blocked by
+    the coverage wall, also try the descent direction rotated by +-45 and +-90 degrees
+    (same step scale, shorter radius) and keep the feasible move that shortens the
+    node's total neighbour distance the most.  Degree-2/1 moves never increase any
     path length; higher-degree moves are accepted only if all constraints hold."""
     Q = Q.copy()
     n = len(Q)
     detp = list(range(pk))
+    ROT = ((0.7071067811865476, 0.7071067811865476), (0.7071067811865476, -0.7071067811865476))
     for ps in range(max_passes):
         counts = net.counts(Q, E)
         adj = [[] for _ in range(n)]
@@ -837,7 +841,8 @@ def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
                     d = np.maximum(np.hypot(*(pts - tgt).T), 1e-6)
                     tgt = (pts / d[:, None]).sum(0) / (1.0 / d).sum()
             dv = tgt - x
-            if float(np.hypot(*dv)) < 1e-4:
+            dd = float(np.hypot(*dv))
+            if dd < 1e-4:
                 continue
             oldm = [net.mask(Q, s, nb) for nb in nbrs]
             base = counts.copy()
@@ -845,45 +850,66 @@ def refine_reloc(net, Q, E, pk, cov_t, det_t, cut_t, max_passes=3):
                 base -= m
             L0 = sum(math.dist(Q[s], Q[nb]) for nb in nbrs)
 
-            def ok(t):
-                Q2 = Q.copy(); Q2[s] = x + t * dv
+            def ok(Q2):
                 net.invalidate(s)
                 c2 = base.copy()
                 for nb in nbrs:
                     c2 += net.mask(Q2, s, nb)
                 return c2, net.cov(c2), Q2
 
-            c2, cv, Q2 = ok(1.0)
-            best_t = 1.0 if cv >= cov_t - 1e-12 else 0.0
-            if best_t == 0.0:
-                lo, hi = 0.0, 1.0
-                for _ in range(14):
-                    mid = 0.5 * (lo + hi)
-                    _, cv, _ = ok(mid)
-                    if cv >= cov_t - 1e-12:
-                        lo = mid
-                    else:
-                        hi = mid
-                best_t = lo
-                net.invalidate(s)
-            acc = False
-            if best_t > 0.02:
-                c2, cv, Q2 = ok(best_t)
+            # candidate move vectors: the median target, then rotations of it
+            vecs = [dv]
+            for sc in (0.5, 1.0):
+                for (c_, s_) in ROT:
+                    for sgn in (1.0, -1.0):
+                        vecs.append(np.array([(c_ * dv[0] - sgn * s_ * dv[1]),
+                                              (sgn * s_ * dv[0] + c_ * dv[1])], float) * sc)
+            best = None
+            for v in vecs:
+                Q2 = Q.copy(); Q2[s] = x + v
+                c2, cv, Q2 = ok(Q2)
                 if cv >= cov_t - 1e-12:
-                    L1 = sum(math.dist(Q2[s], Q[nb]) for nb in nbrs)
-                    if L1 < L0 - 1e-4:
-                        if len(nbrs) <= 2:
-                            acc = True
-                        else:
-                            st = net.metrics(Q2, E, detp, c2)
-                            if feasible(st, cov_t, det_t, cut_t):
-                                acc = True
-                    if acc:
-                        Q = Q2; counts = c2; moved += 1
-                    else:
-                        net.invalidate(s)
+                    t = 1.0
+                    cand = (c2, Q2)
                 else:
-                    net.invalidate(s)
+                    lo, hi = 0.0, 1.0
+                    for _ in range(12):
+                        mid = 0.5 * (lo + hi)
+                        Q2m = Q.copy(); Q2m[s] = x + mid * v
+                        _, cvm, _ = ok(Q2m)
+                        if cvm >= cov_t - 1e-12:
+                            lo = mid
+                        else:
+                            hi = mid
+                    t = lo
+                    if t <= 0.02:
+                        net.invalidate(s)
+                        continue
+                    Q2m = Q.copy(); Q2m[s] = x + t * v
+                    c2, cv, Q2m = ok(Q2m)
+                    if cv < cov_t - 1e-12:
+                        net.invalidate(s)
+                        continue
+                    cand = (c2, Q2m)
+                Qb = cand[1]
+                L1 = sum(math.dist(Qb[s], Q[nb]) for nb in nbrs)
+                if L1 < L0 - 1e-4 and (best is None or L1 < best[0]):
+                    best = (L1, t, cand[0], Qb)
+            if best is None:
+                net.invalidate(s)
+                continue
+            L1, t, c2, Qb = best
+            acc = False
+            if len(nbrs) <= 2:
+                acc = True
+            else:
+                st = net.metrics(Qb, E, detp, c2)
+                if feasible(st, cov_t, det_t, cut_t):
+                    acc = True
+            if acc:
+                net.invalidate(s)
+                Q = Qb; c2b, cvb, _ = ok(Q)
+                counts = c2b; moved += 1
             else:
                 net.invalidate(s)
         if moved == 0:
