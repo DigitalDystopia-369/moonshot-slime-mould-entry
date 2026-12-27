@@ -1112,6 +1112,89 @@ def prune(net, Q, E, pk, cov_t, det_t, cut_t, max_rounds=30):
             break
     return Q, E, st
 
+def chord_exchange(net, Q, E, pk, cov_t, det_t, cut_t, radius=3.0, max_rounds=8, min_len=0.5, loc=1e9):
+    """Swap detour-only edges for shorter chords after the relocation loop.
+
+    An edge whose removal costs no coverage (no cell is covered only by it) but would
+    push the mean detour above det_t is 'detour-blocked'.  For each such edge (longest
+    first) the exact mean detour of E - e + f is evaluated for every candidate chord f
+    joining two existing nodes near e's endpoints; the best strictly shortening feasible
+    swap is applied and the scan repeats until no swap improves."""
+    E = sorted(set(E))
+    detp = list(range(pk))
+    straight = cdist(Q[:pk], Q[:pk])
+    iu = np.triu_indices(pk, 1)
+    spairs = straight[iu]
+    nt = len(Q)
+
+    def dijk(Ecur):
+        m = len(Ecur)
+        ea = np.fromiter((e[0] for e in Ecur), np.int32, m)
+        eb = np.fromiter((e[1] for e in Ecur), np.int32, m)
+        L = np.hypot(Q[ea, 0] - Q[eb, 0], Q[ea, 1] - Q[eb, 1])
+        rows = np.concatenate([ea, eb]); cols = np.concatenate([eb, ea])
+        G = csr_matrix((np.concatenate([L, L]), (rows, cols)), shape=(nt, nt))
+        return dijkstra(G, directed=False, indices=detp)
+
+    for rnd in range(max_rounds):
+        Es = set(E)
+        cand = [e for e in cand_edges(Q, radius) if e not in Es]
+        cand = np.array(cand, np.int32) if cand else np.zeros((0, 2), np.int32)
+        if not len(cand):
+            break
+        Lc = np.hypot(Q[cand[:, 0], 0] - Q[cand[:, 1], 0], Q[cand[:, 0], 1] - Q[cand[:, 1], 1])
+        counts = net.counts(Q, E)
+        one = counts == 1
+        dC = np.array([float(net.pw[one & net.mask(Q, a, b)].sum()) for a, b in E])
+        lens = np.array([math.hypot(Q[a, 0] - Q[b, 0], Q[a, 1] - Q[b, 1]) for a, b in E])
+        A = cand[:, 0]; B = cand[:, 1]
+        qa = Q[A]; qb = Q[B]
+        opts = []
+        for k in np.argsort(-lens, kind="stable"):
+            k = int(k)
+            if dC[k] > 0.0 or lens[k] < min_len:
+                continue
+            u, v = E[k]
+            qu = Q[u]; qv = Q[v]
+            dAu = np.hypot(qa[:, 0] - qu[0], qa[:, 1] - qu[1]); dBu = np.hypot(qb[:, 0] - qu[0], qb[:, 1] - qu[1])
+            dAv = np.hypot(qa[:, 0] - qv[0], qa[:, 1] - qv[1]); dBv = np.hypot(qb[:, 0] - qv[0], qb[:, 1] - qv[1])
+            near = (np.minimum(np.maximum(dAu, dBv), np.maximum(dBu, dAv)) <= loc) & (Lc < lens[k] - 1e-4)
+            idx = np.flatnonzero(near)
+            if not len(idx):
+                continue
+            E2 = E[:k] + E[k + 1:]
+            D2 = dijk(E2)
+            baseM = D2[:, detp]
+            if float(np.mean(baseM[iu] / spairs)) <= det_t + 1e-9:
+                continue        # removable outright; not detour-blocked
+            Ai = A[idx]; Bi = B[idx]; Li = Lc[idx]
+            Da = D2[:, Ai].T; Db = D2[:, Bi].T
+            newM = np.minimum(baseM[None], np.minimum(Da[:, :, None] + Li[:, None, None] + Db[:, None, :],
+                                                      Db[:, :, None] + Li[:, None, None] + Da[:, None, :]))
+            dets = np.mean(newM[:, iu[0], iu[1]] / spairs[None], axis=1)
+            feas = np.flatnonzero(dets <= det_t + 1e-9)
+            if len(feas):
+                j = feas[int(np.argmin(Li[feas]))]
+                gain = float(lens[k] - Li[j])
+                if gain > 1e-4:
+                    opts.append((gain, k, (int(Ai[j]), int(Bi[j]))))
+        if not opts:
+            break
+        opts.sort(key=lambda z: (-z[0], z[1]))
+        done = False
+        for gain, k, f in opts[:200]:
+            Enew = sorted([e for j, e in enumerate(E) if j != k] + [f])
+            stn = net.metrics(Q, Enew, detp)
+            if feasible(stn, cov_t, det_t, cut_t):
+                E = Enew
+                done = True
+                break
+        if not done:
+            break
+    st = net.metrics(Q, E, detp)
+    return Q, E, st
+
+
 def compress(Q, E, pk):
     """Keep peaks and nodes used by E; remap indices. Peaks stay 0..pk-1 in order."""
     used = set(range(pk))
@@ -1138,8 +1221,10 @@ def run_config(X, P, cov_t, det_t, cut_t, ncand, spacing, radius, seed, splits=T
     Q, E = compress(Q, list(E), pk)
     net2 = Net(X, P)
     Q, E, st = prune(net2, Q, E, pk, cov_t, det_t, cut_t)
-    for _ in range(2):
+    for it in range(2):
         Q, E, counts = refine_reloc(net2, Q, E, pk, cov_t, det_t, cut_t)
+        Q, E, st = prune(net2, Q, E, pk, cov_t, det_t, cut_t)
+        Q, E, st = chord_exchange(net2, Q, E, pk, cov_t, det_t, cut_t, radius=radius)
         Q, E, st = prune(net2, Q, E, pk, cov_t, det_t, cut_t)
     return Q, E, st
 
