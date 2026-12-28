@@ -1280,6 +1280,20 @@ def solve(people, peaks, interior=True, gap=4.0):
             best = (key, Q, E)
     Q, E = best[1], best[2]
     Q, E = compress(Q, E, pk)
+    # iteration 17: one last relocation / prune / chord-exchange round on the winning
+    # network.  The loop inside run_config ends with an exchange followed by a prune;
+    # the probe showed the relocation pass after that final exchange still slides
+    # Steiner nodes (it unlocks a few more edge removals): berlin -0.24 km, warsaw
+    # -0.55 km, seoul -0.82 km, madrid -0.03 km on the iteration-16 final states.
+    net3 = Net(X, P)
+    detp = list(range(pk))
+    st0 = net3.metrics(Q, E, detp)
+    Q2, E2, counts = refine_reloc(net3, Q, E, pk, COV_T, DET_T, CUT_T)
+    Q2, E2, st2 = prune(net3, Q2, E2, pk, COV_T, DET_T, CUT_T)
+    Q2, E2, st2 = chord_exchange(net3, Q2, E2, pk, COV_T, DET_T, CUT_T, radius=3.0)
+    Q2, E2, st2 = prune(net3, Q2, E2, pk, COV_T, DET_T, CUT_T)
+    if feasible(st2, COV_T, DET_T, CUT_T) and st2["length_km"] < st0["length_km"] - 1e-9:
+        Q, E = compress(Q2, E2, pk)
     return Q, E
 
 
